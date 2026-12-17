@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Monitor Estatístico  v6.0
+Monitor Estatístico  v7.0
 -------------------------
-Acompanhe os números da sua empresa, importe planilhas e gere relatórios (Excel, Power BI, Word, HTML).
-Pensado para quem NÃO entende de estatística: tudo é explicado em português simples.
+Acompanhe os números da sua empresa, importe planilhas, converse com o Sigma e gere relatórios
+(Excel, Power BI, Word, HTML). Tudo em português simples, para quem NÃO entende de estatística.
 Python + Tkinter, SEM dependências externas (só a biblioteca padrão).
 
-  * Painel com resumo em uma frase, metas, alertas e "o que os números dizem"
-  * Gráficos com leitura em português, estimativa dos próximos pontos e comparativo de períodos
-  * Planilhas: importa CSV / TXT / JSON / XLSX (ou cola do Excel), limpa, agrupa e vira indicador
-  * Alertas com sensibilidade ajustável, aviso de dados parados e cópia de segurança diária
-  * Relatórios: Excel nativo, pacote Power BI, Word, HTML interativo, JSON e CSV
-  * Ajuda embutida: guia rápido, glossário e dicas ao passar o mouse
+  * Login de verdade: contas salvas em banco SQLite, senha com hash, código de recuperação,
+    bloqueio após tentativas erradas e exclusão do perfil só quando a pessoa quiser
+  * Sigma: assistente local que explica, avalia, prevê e guia a pessoa pelo seu ano
+  * Meu ano: retrospectiva em slides com nota, destaques, pontos de atenção e plano de ação
+  * Previsões: o que deve acontecer nos próximos 7 a 180 dias, com faixa de incerteza
+  * Interface viva: animações, avisos rápidos, busca Ctrl+K e atalhos
+  * Planilhas (CSV/Excel/JSON), alertas, relatórios Excel/Power BI/Word/HTML, backup diário
 
 Rodar:  python monitor_estatistico.py
 Dados guardados em ~/.monitor_estatistico (compatível com as versões anteriores).
@@ -27,8 +28,11 @@ import os
 import random
 import re
 import sqlite3
+import secrets
 import statistics
 import subprocess
+import time
+import traceback
 import sys
 import tkinter as tk
 import webbrowser
@@ -39,13 +43,13 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 # ----------------------------------------------------------------------------
 # Configuração / temas
 # ----------------------------------------------------------------------------
 APP_NAME = "Monitor Estatístico"
-VERSION = "6.0"
+VERSION = "7.0"
 ICON_PNG = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAACiUlEQVR42u1bsU7DMBC9P2Bi6xfwEyx8AsydkVi6VsAGG1moYELslVBZGWBiQgghsSCQEKKVEBOMbMZXJVDaXBzHPiexfdJJUeI4vnfPd2crBiBkaeuyI7UndShVtFSHqQ0d0BH5QtJioylNyhiOXh97aHymY5INARhfDEIgxv+CEMKcLxcTUuqLQLUDaZoIFYAetDzPG9cJELDxU40A1PHRtZ1DMTheF6PT1aniNd4LAgA0VlxAruIzrwHoJ5uk8ZliG28BUBmfqZcAdPd3SwOAbSMAvgHQP9orDQC29QqAle1rMXl/Lg0AtsV3vAFgcPUmpvLYUwOAbaTgO14AgJ78J/cbtPH4bEZcsACceX9WXhMxOV/+ozxey3vz4oIF4NT7qYzuPhba4r084WYBOPc+YRQFFjcLwLX3iwzSAazxAFDGrB3c0qtE+cw1C9gAmHx+Lxhy8/KlfA/bzAv21SoA+mdP2t5XsQD7bA0Apl6syp5GAGDDgyYMqh0AKp9r7x2UrB8aBYDNXO4qJUJdhY9LMJ0AQA3YJHjlBVPbLIAmpL46UyLUXfjUXRgBp/e7Jw/me4myD04WgJXtrhzv2/QS1b+NWABckd/mPKUYZiMjAEfVx1G2UhnBtDoE29TkKlkpsE2nGtguebkWLUUsMCmRwWZk5t69oYotk4wDtoIe55q9TECsGhRBZw5SFORaqelOv2wK6sQgUBmNH6OCnYstK90APDsmHLsKDNCNulwFia0CTDcrQRWazVO/Ti07Rm0AioJd26QoOEKVlNM2KZqioJpniB4qR3XH9hueHGs2blV8ij9KRgAiABGA4H+XD/7ARNhHZoI/NBWPzcWDk/HobDw8HfLx+R80hDLNTu3FrQAAAABJRU5ErkJggg=="
 APP_DIR = os.path.join(os.path.expanduser("~"), ".monitor_estatistico")
 os.makedirs(APP_DIR, exist_ok=True)
@@ -364,7 +368,7 @@ def explain_series(s, v, fc=None, comparativo=""):
         return [("info", "Ainda não há medições neste indicador. Lance valores em Indicadores > + Medição ou "
                          "importe uma planilha em Planilhas.")]
     d = describe(v)
-    out = [("n", f"O valor mais recente é {fmt(v[-1])}{un}.")]
+    out = [("n", f"O valor mais recente é {fv(v[-1], s)}.")]
     if d["n"] >= 8 and d["dp"] > 0:
         lo, hi = d["media"] - 2 * d["dp"], d["media"] + 2 * d["dp"]
         out.append(("n", f"Normalmente ele fica entre {fmt(lo)} e {fmt(hi)} (média de {fmt(d['media'])}). "
@@ -385,14 +389,14 @@ def explain_series(s, v, fc=None, comparativo=""):
                     + (" (bom sinal)." if bom else " (vale observar)." if bom is False else ".")))
     gp = goal_pct(v[-1], s["meta"], s["sentido"])
     if gp is not None:
-        ideal = (f"O ideal é ficar em {fmt(s['meta'])}{un} ou menos" if s["sentido"] == "menor"
-                 else f"A meta é chegar a {fmt(s['meta'])}{un}")
+        ideal = (f"O ideal é ficar em {fv(s['meta'], s)} ou menos" if s["sentido"] == "menor"
+                 else f"A meta é chegar a {fv(s['meta'], s)}")
         if gp >= 100:
             out.append(("ok", f"Meta batida! {ideal}, e você está lá."))
         elif gp >= 90:
-            out.append(("warn", f"Quase na meta ({fmt(gp, 0)}%). {ideal}; hoje está em {fmt(v[-1])}{un}."))
+            out.append(("warn", f"Quase na meta ({fmt(gp, 0)}%). {ideal}; hoje está em {fv(v[-1], s)}."))
         else:
-            out.append(("crit", f"Ainda longe da meta ({fmt(gp, 0)}%). {ideal}; hoje está em {fmt(v[-1])}{un}."))
+            out.append(("crit", f"Ainda longe da meta ({fmt(gp, 0)}%). {ideal}; hoje está em {fv(v[-1], s)}."))
     if d["n"] >= 8:
         k = min(12, d["n"])
         ch = slope(v[-k:]) * (k - 1)
@@ -894,6 +898,9 @@ CREATE TABLE IF NOT EXISTS drows(
   id INTEGER PRIMARY KEY, dataset_id INTEGER NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
   dados TEXT);
 CREATE INDEX IF NOT EXISTS idx_drows ON drows(dataset_id);
+CREATE TABLE IF NOT EXISTS chat(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  papel TEXT, texto TEXT, ts TEXT);
 """
 
 
@@ -909,6 +916,11 @@ class DB:
                 self.con.execute(f"ALTER TABLE series ADD COLUMN {c} {t}")
         if "caminho" not in {r["name"] for r in self.q("PRAGMA table_info(datasets)")}:
             self.con.execute("ALTER TABLE datasets ADD COLUMN caminho TEXT")
+        ucols = {r["name"] for r in self.q("PRAGMA table_info(users)")}
+        for c, ty in (("recup_salt", "TEXT"), ("recup_hash", "TEXT"), ("falhas", "INTEGER DEFAULT 0"),
+                      ("bloqueado_ate", "TEXT"), ("ultimo_login", "TEXT")):
+            if c not in ucols:
+                self.con.execute(f"ALTER TABLE users ADD COLUMN {c} {ty}")
         self.con.commit()
 
     def q(self, sql, args=()):
@@ -1215,6 +1227,12 @@ def html_report(app, title="", dias=None, with_data=True, with_insights=True):
                           f"<h2>Qualidade por coluna</h2><table><tr><th>Coluna</th><th>Tipo</th><th class=r>Vazios</th>"
                           f"<th class=r>Únicos</th><th>Resumo</th></tr>{trs}</table>")
     nav = "".join(f"<button data-p='{pid}'{' class=on' if i == 0 else ''}>{name}</button>" for i, (pid, name) in enumerate(pages))
+    rvh = year_review(app)
+    rv_html = ""
+    if rvh:
+        rv_html = ("<h2>Retrospectiva do período</h2><div class=box>" + "".join(f"<p style='margin:4px 0'>{X(l)}</p>" for l in review_lines(rvh))
+                   + "<h3 style='margin-top:12px'>Plano de ação sugerido</h3>"
+                   + "".join(f"<p style='margin:4px 0'>{k}. {X(a_)}</p>" for k, a_ in enumerate(rvh["actions"], 1)) + "</div>")
     html = (
         f"<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{X(title)}</title><style>{REPORT_CSS}</style></head><body>"
@@ -1226,7 +1244,7 @@ def html_report(app, title="", dias=None, with_data=True, with_insights=True):
         f"<div class=kpi><span>Metas batidas</span><b>{hit}/{tot}</b></div><div class=kpi><span>Dados externos</span><b>{nds}</b></div>"
         f"<div class=kpi style='text-align:center'><span>Índice de saúde</span>{svg_donut(st['saude'], hc)}</div></div>"
         f"<div class=two><div><h2>O que os números dizem</h2>{ins_html}</div>"
-        f"<div><h2>Atingimento das metas</h2><div class=box>{svg_hbar(goals, suffix='%')}</div></div></div></section>"
+        f"<div><h2>Atingimento das metas</h2><div class=box>{svg_hbar(goals, suffix='%')}</div></div></div>{rv_html}</section>"
         f"<section class=page id=p2>{chips}<div class=grid>{''.join(cards) or '<p class=muted>Sem medições no período.</p>'}</div></section>"
         + (f"<section class=page id=p3>{data_html}</section>" if with_data and nds else "")
         + f"<section class=page id=p4><h2>Alertas ativos</h2><table><tr><th>Data</th><th>Indicador</th><th>Nível</th><th>Tipo</th>"
@@ -2004,6 +2022,14 @@ def build_docx(app, path, title=""):
                         _wrun(" — " + it["texto"], False, "605E5C")))
     if not ins:
         b.append(_wpara(_wrun("Sem conclusões ainda: adicione medições ou dados externos.")))
+    rvw = year_review(app)
+    if rvw:
+        b.append(_wpara(_wrun("Retrospectiva do período"), "Heading1"))
+        for ln in review_lines(rvw):
+            b.append(_wpara(_wrun(ln)))
+        b.append(_wpara(_wrun("Plano de ação sugerido"), "Heading2"))
+        for k, a_ in enumerate(rvw["actions"], 1):
+            b.append(_wpara(_wrun(f"{k}. {a_}")))
     b.append(_wpara(_wrun("Indicadores"), "Heading1"))
     rows = []
     for r in series_rows(app):
@@ -2060,7 +2086,7 @@ def build_json(app):
     e, u = app.company(), app.user
     data = {"gerado_em": ts_str(datetime.now()), "app": f"{APP_NAME} {VERSION}",
             "empresa": {k: e[k] for k in ("nome", "cnpj", "setor", "porte", "cidade", "responsavel", "funcionarios", "metas")},
-            "resumo": app.summary(), "analise": app.insights(), "indicadores": [], "alertas": [], "dados_externos": []}
+            "resumo": app.summary(), "analise": app.insights(), "retrospectiva": (lambda r: review_lines(r) if r else [])(year_review(app)), "indicadores": [], "alertas": [], "dados_externos": []}
     for r in series_rows(app):
         s, d = r["s"], r["d"]
         data["indicadores"].append({
@@ -2117,6 +2143,685 @@ def open_file(path):
             subprocess.Popen(["xdg-open", path])
     except OSError:
         pass
+
+
+# ----------------------------------------------------------------------------
+# Contas: validação, recuperação de senha, bloqueio por tentativas, histórico do chat
+# ----------------------------------------------------------------------------
+AVATAR_COLORS = ["#0f6cbd", "#107c10", "#d83b01", "#5c2d91", "#038387", "#b58900", "#c50f1f", "#486991"]
+MAX_FALHAS, BLOQUEIO_S = 5, 60
+DICAS = [
+    "Defina metas nos seus indicadores: sem meta, fica difícil saber se os números estão bons.",
+    "Importe uma planilha em Planilhas: o app descobre sozinho o que é número, data e texto.",
+    "Passe o mouse sobre qualquer botão ou sobre o “?” para ver uma explicação rápida.",
+    "Aperte Ctrl+K para buscar qualquer tela, indicador ou ação em segundos.",
+    "Pergunte ao Sigma: “como foi meu ano?” ou “o que devo fazer agora?”.",
+    "Em Gráficos, ligue a estimativa para ver para onde o indicador caminha.",
+    "O Excel gerado em Relatórios já vem com fórmulas e gráficos prontos.",
+    "Valores fora do normal nem sempre são erros: pode ser uma promoção ou um feriado. Vale conferir.",
+    "O app faz uma cópia de segurança por dia. Você pode restaurar em Ajustes.",
+    "Em Previsões você vê quando cada indicador deve bater a meta, se continuar no ritmo atual."]
+
+
+def norm(s):
+    return unicodedata.normalize("NFKD", (s or "").lower()).encode("ascii", "ignore").decode()
+
+
+def avatar_color(username):
+    return AVATAR_COLORS[sum(map(ord, username or "x")) % len(AVATAR_COLORS)]
+
+
+def initials(nome):
+    p = (nome or "").split()
+    return ((p[0][0] + (p[-1][0] if len(p) > 1 else "")).upper()) if p else "?"
+
+
+def saudacao():
+    h = datetime.now().hour
+    return "Bom dia" if h < 12 else "Boa tarde" if h < 18 else "Boa noite"
+
+
+def password_strength(pw):
+    """Retorna (fração 0..1, rótulo, tipo de cor)."""
+    pts = ((len(pw) >= 8) + (len(pw) >= 12) + (any(c.islower() for c in pw) and any(c.isupper() for c in pw))
+           + any(c.isdigit() for c in pw) + any(not c.isalnum() for c in pw))
+    if not pw:
+        return 0.0, "", "muted"
+    if len(pw) < 6:
+        return 0.15, "Muito curta (mínimo 6)", "crit"
+    return (0.3, "Fraca", "crit") if pts <= 1 else (0.55, "Razoável", "warn") if pts == 2 else \
+        (0.8, "Boa", "info") if pts == 3 else (1.0, "Forte", "ok")
+
+
+def validate_account(db, username, nome, email, pw, pw2):
+    username = username.strip().lower()
+    if not nome.strip():
+        raise ValueError("Informe seu nome.")
+    if len(username) < 3 or not re.fullmatch(r"[a-z0-9_.-]+", username):
+        raise ValueError("Usuário: mínimo 3 caracteres, só letras, números, _ . -")
+    if email.strip() and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email.strip()):
+        raise ValueError("E-mail inválido.")
+    if len(pw) < 6:
+        raise ValueError("A senha precisa de pelo menos 6 caracteres.")
+    if pw != pw2:
+        raise ValueError("As senhas não conferem.")
+    if db.one("SELECT 1 FROM users WHERE username=?", (username,)):
+        raise ValueError("Esse usuário já existe. Escolha outro.")
+
+
+def new_recovery_code():
+    alfabeto = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return "-".join("".join(secrets.choice(alfabeto) for _ in range(4)) for _ in range(3))
+
+
+def _clean_code(code):
+    return re.sub(r"[^A-Z0-9]", "", (code or "").upper())
+
+
+def set_recovery(db, uid):
+    """Gera um novo código de recuperação (o anterior deixa de valer). Só o hash fica salvo."""
+    code = new_recovery_code()
+    salt, h = hash_pw(_clean_code(code))
+    db.run("UPDATE users SET recup_salt=?, recup_hash=? WHERE id=?", (salt, h, uid))
+    return code
+
+
+def login_attempt(db, login, pw):
+    """('ok', linha) | ('bad', tentativas_restantes) | ('locked', segundos) | ('none', None)"""
+    login = login.strip().lower()
+    row = db.one("SELECT * FROM users WHERE username=? OR lower(email)=?", (login, login)) if login else None
+    if not row:
+        hash_pw(pw or "x")  # custo parecido, para não revelar se a conta existe pelo tempo de resposta
+        return "none", None
+    now = datetime.now()
+    if row["bloqueado_ate"]:
+        try:
+            until = datetime.strptime(row["bloqueado_ate"], "%Y-%m-%d %H:%M:%S")
+            if until > now:
+                return "locked", int((until - now).total_seconds()) + 1
+        except ValueError:
+            pass
+    if check_pw(pw or "", row["salt"], row["hash"]):
+        db.run("UPDATE users SET falhas=0, bloqueado_ate=NULL, ultimo_login=? WHERE id=?",
+               (now.strftime("%Y-%m-%d %H:%M:%S"), row["id"]))
+        return "ok", db.one("SELECT * FROM users WHERE id=?", (row["id"],))
+    falhas = (row["falhas"] or 0) + 1
+    if falhas >= MAX_FALHAS:
+        db.run("UPDATE users SET falhas=0, bloqueado_ate=? WHERE id=?",
+               ((now + timedelta(seconds=BLOQUEIO_S)).strftime("%Y-%m-%d %H:%M:%S"), row["id"]))
+        return "locked", BLOQUEIO_S
+    db.run("UPDATE users SET falhas=? WHERE id=?", (falhas, row["id"]))
+    return "bad", MAX_FALHAS - falhas
+
+
+def reset_password(db, username, code, new_pw):
+    row = db.one("SELECT * FROM users WHERE username=?", ((username or "").strip().lower(),))
+    if not row or not row["recup_hash"] or not check_pw(_clean_code(code), row["recup_salt"], row["recup_hash"]):
+        raise ValueError("Usuário ou código de recuperação incorreto.")
+    if len(new_pw) < 6:
+        raise ValueError("A nova senha precisa de pelo menos 6 caracteres.")
+    salt, h = hash_pw(new_pw)
+    db.run("UPDATE users SET salt=?, hash=?, falhas=0, bloqueado_ate=NULL WHERE id=?", (salt, h, row["id"]))
+    return set_recovery(db, row["id"])
+
+
+def delete_user(db, uid):
+    """Apaga a conta e tudo que depende dela (empresa, indicadores, medições, planilhas, alertas, conversas)."""
+    db.run("DELETE FROM users WHERE id=?", (uid,))
+    db.con.execute("VACUUM")
+
+
+def chat_add(db, uid, papel, texto):
+    db.run("INSERT INTO chat(user_id,papel,texto,ts) VALUES(?,?,?,?)", (uid, papel, texto, ts_str(datetime.now())))
+
+
+def chat_load(db, uid, n=60):
+    return list(reversed(db.q("SELECT papel, texto FROM chat WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, n))))
+
+
+# ----------------------------------------------------------------------------
+# Previsões
+# ----------------------------------------------------------------------------
+def parse_ts(ts):
+    return datetime.strptime(ts, "%Y-%m-%d %H:%M")
+
+
+def forecast_points(pts, horizon_days, max_fit=120):
+    """Tendência linear (+ efeito do dia da semana, se houver) com faixa de incerteza. None se faltar dado."""
+    if len(pts) < 5:
+        return None
+    pts = pts[-max_fit:]
+    t0 = parse_ts(pts[0]["ts"])
+    xs = [(parse_ts(p["ts"]) - t0).total_seconds() / 86400 for p in pts]
+    ys = [p["valor"] for p in pts]
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        return None
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    a = my - b * mx
+    res = [y - (a + b * x) for x, y in zip(xs, ys)]
+    sst, sse = sum((y - my) ** 2 for y in ys), sum(r * r for r in res)
+    r2 = 1 - sse / sst if sst > 0 else 0.0
+    sd = math.sqrt(sse / max(1, n - 2))
+    gaps = sorted(xs[i + 1] - xs[i] for i in range(n - 1))
+    step = max(gaps[len(gaps) // 2], 1 / 24)
+    seas = None
+    if step <= 1.5 and n >= 28:
+        bk = {}
+        for p, r in zip(pts, res):
+            bk.setdefault(parse_ts(p["ts"]).weekday(), []).append(r)
+        if len(bk) == 7 and all(len(v) >= 3 for v in bk.values()):
+            cand = {k: statistics.fmean(v) for k, v in bk.items()}
+            vr = statistics.pvariance(res)
+            vs = statistics.pvariance([cand[parse_ts(p["ts"]).weekday()] for p in pts])
+            if vr > 0 and vs / vr >= 0.1:
+                seas = cand
+    last = parse_ts(pts[-1]["ts"])
+    steps = max(1, min(60, round(horizon_days / step)))
+    eff = horizon_days / steps
+    out = []
+    for i in range(1, steps + 1):
+        dt = last + timedelta(days=eff * i)
+        x = (dt - t0).total_seconds() / 86400
+        yhat = a + b * x + (seas[dt.weekday()] if seas else 0)
+        spread = 1.96 * sd * math.sqrt(1 + 1 / n + (x - mx) ** 2 / sxx)
+        out.append((dt, yhat, yhat - spread, yhat + spread))
+    conf = "Alta" if r2 >= 0.5 and n >= 20 else "Média" if r2 >= 0.2 and n >= 10 else "Baixa"
+    # com efeito do dia da semana, comparamos o NÍVEL (tendência) de hoje com o do fim do período
+    x_end = (out[-1][0] - t0).total_seconds() / 86400
+    base = a + b * xs[-1] if seas is not None else ys[-1]
+    end = a + b * x_end if seas is not None else out[-1][1]
+    return {"pts": out, "slope_day": b, "r2": r2, "sd": sd, "conf": conf, "n": n, "seasonal": seas is not None,
+            "last": ys[-1], "horizon": horizon_days, "base": base, "end": end, "spread": (out[-1][3] - out[-1][2]) / 2}
+
+
+def eta_meta(f, meta, sentido, last=None):
+    """Dias até bater a meta no ritmo atual. 0 = já bateu; None = não chega (ou muito longe)."""
+    if meta is None or not f:
+        return None
+    y = f["base"] if last is None else last
+    if (sentido == "menor" and y <= meta) or (sentido != "menor" and y >= meta):
+        return 0.0
+    if abs(f["slope_day"]) < 1e-12:
+        return None
+    days = (meta - y) / f["slope_day"]
+    return days if 0 < days <= 730 else None
+
+
+def forecast_summary(app, horizon=30):
+    out = []
+    for s in app.db.q("SELECT * FROM series WHERE user_id=? ORDER BY nome", (app.user["id"],)):
+        f = forecast_points(app.points(s["id"]), horizon)
+        if not f:
+            continue
+        last, fin = f["base"], f["pts"][-1]
+        chg = (f["end"] - last) / abs(last) * 100 if last else None
+        risk = None
+        for dt, y, lo, hi in f["pts"]:
+            if s["lmax"] is not None and y > s["lmax"]:
+                risk = ("máximo", dt)
+                break
+            if s["lmin"] is not None and y < s["lmin"]:
+                risk = ("mínimo", dt)
+                break
+        out.append({"s": s, "f": f, "chg": chg, "base": f["base"], "end": f["end"],
+                    "band": (f["end"] - f["spread"], f["end"] + f["spread"]), "fav": trend_good(chg, s["sentido"]) if chg is not None else None,
+                    "eta": eta_meta(f, s["meta"], s["sentido"]), "risk": risk, "final": fin})
+    return sorted(out, key=lambda r: -abs(r["chg"] or 0))
+
+
+def fv(x, s):
+    """Valor com a unidade no lugar certo (R$ 1.234,00 / 12,5 ms / 3,1 %)."""
+    un = s["unidade"] or ""
+    return f"R$ {fmt(x)}" if un.strip().upper() == "R$" else f"{fmt(x)} {un}".strip()
+
+
+def explain_forecast(r, horizon):
+    """Frases simples sobre uma previsão. r vem de forecast_summary."""
+    s, f = r["s"], r["f"]
+    un = f" {s['unidade']}" if s["unidade"] else ""
+    lo, hi = r["band"]
+    nota = " (média recente, sem o efeito do dia da semana)" if f["seasonal"] else ""
+    out = [("n", f"Hoje: {fv(r['base'], s)}{nota}. Em {horizon} dias a estimativa é {fv(r['end'], s)}, "
+                 f"com boa chance de ficar entre {fmt(lo)} e {fmt(hi)}.")]
+    if r["chg"] is not None and abs(r["chg"]) >= 0.5:
+        bom = r["fav"]
+        out.append(("ok" if bom else "warn" if bom is False else "n",
+                    f"Isso é {'uma alta' if r['chg'] > 0 else 'uma queda'} de {fmt(abs(r['chg']), 1)}%"
+                    + (" (bom sinal)." if bom else " (vale atenção)." if bom is False else ".")))
+    else:
+        out.append(("n", "A estimativa é de que o valor fique praticamente estável."))
+    if s["meta"] is not None:
+        eta = r["eta"]
+        if eta == 0:
+            out.append(("ok", "A meta já está batida e a tendência não a ameaça."))
+        elif eta is not None:
+            out.append(("ok", f"No ritmo atual, a meta de {fmt(s['meta'])}{un} deve ser batida em cerca de {int(round(eta))} dias."))
+        else:
+            out.append(("warn", f"No ritmo atual a meta de {fmt(s['meta'])}{un} não é alcançada: a tendência não aponta para ela."))
+    if r["risk"]:
+        out.append(("crit", f"Atenção: a estimativa passa do limite {r['risk'][0]} que você definiu por volta de {r['risk'][1]:%d/%m/%Y}."))
+    motivo = {"Alta": "o histórico é longo e segue um padrão claro.",
+              "Média": "há um padrão, mas com bastante variação.",
+              "Baixa": "há poucos dados ou eles variam muito — use como referência, não como promessa."}[f["conf"]]
+    out.append(("info", f"Confiança {f['conf'].lower()}: {motivo}" + (" Considerei também o efeito do dia da semana." if f["seasonal"] else "")))
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Retrospectiva do período, nota e plano de ação
+# ----------------------------------------------------------------------------
+def review_window(app):
+    row = app.db.one("SELECT MIN(p.ts) a, MAX(p.ts) b FROM points p JOIN series s ON s.id=p.series_id WHERE s.user_id=?",
+                     (app.user["id"],))
+    if not row or not row["b"]:
+        return None
+    end, first = parse_ts(row["b"]), parse_ts(row["a"])
+    return max(first, end - timedelta(days=365)), end
+
+
+def grade_of(score):
+    return ("A", "Excelente") if score >= 90 else ("B", "Muito bom") if score >= 80 else ("C", "Bom") if score >= 70 else \
+        ("D", "Regular") if score >= 55 else ("E", "Precisa de atenção")
+
+
+def year_review(app):
+    """Balanço dos últimos 12 meses (ou do período registrado). None se não há medições."""
+    w = review_window(app)
+    if not w:
+        return None
+    start, end = w
+    lim, uid = ts_str(start), app.user["id"]
+    rows = []
+    for s in app.db.q("SELECT * FROM series WHERE user_id=? ORDER BY nome", (uid,)):
+        pts = [p for p in app.points(s["id"]) if p["ts"] >= lim]
+        v = [p["valor"] for p in pts]
+        if len(v) < 2:
+            continue
+        k = max(1, len(v) // 3)
+        a0, b0 = statistics.fmean(v[:k]), statistics.fmean(v[-k:])
+        chg = (b0 - a0) / abs(a0) * 100 if a0 else None
+        d = describe(v)
+        rows.append({"s": s, "pts": pts, "v": v, "chg": chg, "d": d,
+                     "fav": trend_good(chg, s["sentido"]) if chg is not None else None,
+                     "cv": d["cv"] if len(v) >= 8 else None, "gp": goal_pct(v[-1], s["meta"], s["sentido"])})
+    if not rows:
+        return None
+    st = app.summary()
+    comps = {}
+    goals = [min(r["gp"], 100) for r in rows if r["gp"] is not None]
+    if goals:
+        comps["Metas"] = (statistics.fmean(goals), 0.40)
+    cvs = [max(0, 100 - min(r["cv"], 100)) for r in rows if r["cv"] is not None]
+    if cvs:
+        comps["Estabilidade"] = (statistics.fmean(cvs), 0.15)
+    comps["Tendência"] = (statistics.fmean(100 if r["fav"] else 20 if r["fav"] is False else 60 for r in rows), 0.20)
+    comps["Saúde dos alertas"] = (st["saude"], 0.25)
+    wsum = sum(wt for _, wt in comps.values())
+    score = sum(vv * wt for vv, wt in comps.values()) / wsum
+    letter, word = grade_of(score)
+    fav = [r for r in rows if r["fav"] and r["chg"] is not None]
+    unf = [r for r in rows if r["fav"] is False and r["chg"] is not None]
+    best = max(fav, key=lambda r: abs(r["chg"])) if fav else None
+    worst = max(unf, key=lambda r: abs(r["chg"])) if unf else None
+    main = max(rows, key=lambda r: len(r["v"]))
+    months = {}
+    for p in main["pts"]:
+        months.setdefault(p["ts"][:7], []).append(p["valor"])
+    months = [(k, statistics.fmean(v)) for k, v in sorted(months.items())]
+    bm = wm = None
+    if len(months) >= 2:
+        low_good = main["s"]["sentido"] == "menor"
+        bm = (min if low_good else max)(months, key=lambda t: t[1])
+        wm = (max if low_good else min)(months, key=lambda t: t[1])
+    al = {r["sev"]: r["c"] for r in app.db.q("SELECT sev, COUNT(*) c FROM alerts WHERE user_id=? AND ts>=? GROUP BY sev", (uid, lim))}
+    days = (end - start).days
+    rv = {"start": start, "end": end, "rows": rows, "best": best, "worst": worst, "main": main, "months": months,
+          "best_month": bm, "worst_month": wm, "alerts": al, "n_pts": sum(len(r["v"]) for r in rows), "n_series": len(rows),
+          "grade": (score, letter, word, comps), "forecast": forecast_summary(app, 30)[:5],
+          "label": ("Últimos 12 meses" if days >= 330 else f"Período registrado ({days} dias)")
+                   + f" — {start:%d/%m/%Y} a {end:%d/%m/%Y}",
+          "nds": app.db.one("SELECT COUNT(*) c FROM datasets WHERE user_id=?", (uid,))["c"]}
+    rv["actions"] = review_actions(app, rv, st)
+    return rv
+
+
+def review_actions(app, rv, st):
+    out = []
+    if st["crit"]:
+        out.append(f"Resolva primeiro os {st['crit']} alerta(s) crítico(s): algum valor passou de um limite que você definiu.")
+    for r in sorted((r for r in rv["rows"] if r["gp"] is not None and r["gp"] < 90), key=lambda r: r["gp"])[:2]:
+        out.append(f"Foque em “{r['s']['nome']}”: está em {fmt(r['gp'], 0)}% da meta.")
+    if rv["worst"]:
+        out.append(f"Investigue por que “{rv['worst']['s']['nome']}” piorou {fmt(abs(rv['worst']['chg']), 0)}% no período.")
+    for r in rv["forecast"]:
+        if r["risk"]:
+            out.append(f"Cuidado com “{r['s']['nome']}”: a estimativa passa do limite {r['risk'][0]} em breve.")
+            break
+    stale = [i["titulo"].split(":")[0] for i in app.insights() if "sem novas medições" in i["titulo"]]
+    if stale:
+        out.append(f"Atualize os dados de “{stale[0]}”: está sem medições recentes.")
+    if not any(r["s"]["meta"] is not None for r in rv["rows"]):
+        out.append("Defina metas para os indicadores principais. Sem meta, é difícil saber se os números estão bons.")
+    for e in [i for i in app.insights() if "vazio" in i["titulo"]][:1]:
+        out.append("Complete os dados faltantes da planilha: " + e["titulo"].split("tem")[0].strip() + ".")
+    if rv["grade"][1] in ("A", "B") and not out:
+        out.append("Mantenha o ritmo e teste metas 5% a 10% mais ambiciosas.")
+    out.append("Gere o relatório (Excel, Word ou Power BI) e compartilhe com quem decide.")
+    return out[:5]
+
+
+def review_lines(rv):
+    """Texto corrido da retrospectiva, para Word/HTML/Sigma."""
+    sc, letter, word, comps = rv["grade"]
+    L = [f"{rv['label']}: {rv['n_pts']} medições em {rv['n_series']} indicadores.",
+         f"Nota do período: {letter} ({fmt(sc, 0)}/100) — {word.lower()}."]
+    for nome, (v, wt) in comps.items():
+        L.append(f"   {nome}: {fmt(v, 0)}/100")
+    if rv["best"]:
+        b = rv["best"]
+        L.append(f"Destaque: {b['s']['nome']} {'subiu' if b['chg'] > 0 else 'caiu'} {fmt(abs(b['chg']), 0)}% (bom sinal).")
+    if rv["worst"]:
+        w = rv["worst"]
+        L.append(f"Ponto de atenção: {w['s']['nome']} {'subiu' if w['chg'] > 0 else 'caiu'} {fmt(abs(w['chg']), 0)}% (vale observar).")
+    if rv["best_month"]:
+        mf = lambda k: f"{k[5:]}/{k[:4]}"
+        L.append(f"Melhor mês de “{rv['main']['s']['nome']}”: {mf(rv['best_month'][0])} (média {fmt(rv['best_month'][1])}); "
+                 f"pior: {mf(rv['worst_month'][0])} (média {fmt(rv['worst_month'][1])}).")
+    return L
+
+
+# ----------------------------------------------------------------------------
+# Sigma: assistente local (sem internet) que responde com os dados do usuário
+# ----------------------------------------------------------------------------
+NO_DATA = ("Ainda não tenho números suficientes para analisar. Importe uma planilha em Planilhas ou lance medições "
+           "em Indicadores — leva poucos minutos.")
+
+
+class Sigma:
+    def __init__(self, app):
+        self.app, self.step = app, None
+
+    def R(self, text, chips=(), links=()):
+        return {"text": text, "chips": list(chips), "links": list(links)}
+
+    def greet(self):
+        nome = (self.app.user["nome"] or "").split()[0] if self.app.user["nome"] else ""
+        return self.R(f"{saudacao()}, {nome}! Eu sou o Sigma, assistente do Monitor Estatístico. Posso explicar seus números, "
+                      "avaliar o seu período, fazer previsões e sugerir o que fazer. Por onde quer começar?",
+                      ["Como foi meu ano?", "Me guie pelo meu ano", "Como estarão meus números no próximo mês?", "O que devo fazer agora?"])
+
+    # ---- utilidades
+    def match_series(self, n):
+        best, score = None, 0
+        for s in self.app.db.q("SELECT * FROM series WHERE user_id=?", (self.app.user["id"],)):
+            sn = norm(s["nome"])
+            sc = len(sn) if sn in n else sum(len(w) for w in sn.split() if len(w) > 3 and w in n)
+            if sc > score:
+                best, score = s, sc
+        return best
+
+    @staticmethod
+    def horizon(n):
+        m = re.search(r"(\d+)\s*(dia|semana|mes|ano)", n)
+        if m:
+            d = int(m.group(1)) * {"dia": 1, "semana": 7, "mes": 30, "ano": 365}[m.group(2)]
+        elif "semana" in n:
+            d = 7
+        elif "ano que vem" in n or "proximo ano" in n:
+            d = 365
+        elif "trimestre" in n:
+            d = 90
+        else:
+            d = 30
+        return max(1, min(d, 180)), d > 180
+
+    # ---- respostas
+    def year(self):
+        rv = year_review(self.app)
+        if not rv:
+            return self.R(NO_DATA, ["Como importar uma planilha?"])
+        t = "\n".join(review_lines(rv)[:2])
+        if rv["best"]:
+            b = rv["best"]
+            t += f"\nDestaque: {b['s']['nome']} ({'subiu' if b['chg'] > 0 else 'caiu'} {fmt(abs(b['chg']), 0)}%, bom sinal)."
+        if rv["worst"]:
+            w = rv["worst"]
+            t += f"\nPonto de atenção: {w['s']['nome']} ({'subiu' if w['chg'] > 0 else 'caiu'} {fmt(abs(w['chg']), 0)}%)."
+        t += f"\nAlertas no período: {sum(rv['alerts'].values())}."
+        return self.R(t, ["Me guie pelo meu ano", "Previsões para o próximo mês", "O que devo fazer agora?"],
+                      [("Abrir Meu ano", "year")])
+
+    def evaluation(self):
+        rv = year_review(self.app)
+        if not rv:
+            return self.R(NO_DATA)
+        sc, letter, word, comps = rv["grade"]
+        expl = {"Metas": "o quanto você chegou nas metas", "Estabilidade": "o quanto os números oscilam pouco",
+                "Tendência": "se a maioria dos indicadores está melhorando", "Saúde dos alertas": "quantos alertas estão ativos"}
+        t = f"Minha avaliação: nota {letter} ({fmt(sc, 0)}/100), {word.lower()}.\n" + "\n".join(
+            f"• {k}: {fmt(v, 0)}/100 — {expl[k]}" for k, (v, wt) in comps.items())
+        weakest = min(comps.items(), key=lambda kv: kv[1][0])
+        t += f"\nO ponto que mais puxa a nota para baixo é “{weakest[0]}”."
+        return self.R(t, ["O que devo fazer agora?", "Me guie pelo meu ano"], [("Abrir Meu ano", "year")])
+
+    def forecast(self, n):
+        days, capped = self.horizon(n)
+        s = self.match_series(n)
+        res = forecast_summary(self.app, days)
+        if s is not None:
+            res = [r for r in res if r["s"]["id"] == s["id"]]
+            if not res:
+                return self.R(f"Preciso de pelo menos 5 medições de “{s['nome']}” para estimar o futuro. Hoje há menos que isso.")
+            r = res[0]
+            t = f"Previsão de “{s['nome']}” para {days} dias:\n" + "\n".join("• " + x[1] for x in explain_forecast(r, days))
+            return self.R(t, ["Previsões para o próximo mês", "O que devo fazer agora?"], [("Ver previsões", "forecast", s["id"])])
+        if not res:
+            return self.R("Para fazer previsões preciso de pelo menos 5 medições em algum indicador. " + NO_DATA)
+        t = f"Se o ritmo atual continuar, em {days} dias:\n"
+        for r in res[:5]:
+            un = f" {r['s']['unidade']}" if r["s"]["unidade"] else ""
+            extra = ""
+            if r["eta"] is not None and r["eta"] > 0:
+                extra = f" — bate a meta em ~{int(round(r['eta']))} dias"
+            elif r["risk"]:
+                extra = f" — pode passar do limite {r['risk'][0]}"
+            t += (f"• {r['s']['nome']}: {fmt(r['base'])} → {fmt(r['end'])}{un} "
+                  f"({'+' if (r['chg'] or 0) >= 0 else '-'}{fmt(abs(r['chg'] or 0), 1)}%, confiança {r['f']['conf'].lower()}){extra}\n")
+        t += "É uma estimativa baseada no histórico, não uma garantia." + (" Limitei a 180 dias: previsões longas perdem confiança." if capped else "")
+        return self.R(t, ["Como foi meu ano?", "O que devo fazer agora?"], [("Ver previsões", "forecast")])
+
+    def recommend(self):
+        rv = year_review(self.app)
+        if not rv:
+            return self.R(NO_DATA)
+        return self.R("Eu faria assim:\n" + "\n".join(f"{i}. {a}" for i, a in enumerate(rv["actions"], 1)),
+                      ["Como estão meus alertas?", "Previsões para o próximo mês"], [("Ver alertas", "alerts")])
+
+    def alerts(self):
+        st = self.app.summary()
+        if not st["alertas"]:
+            return self.R("Nenhum alerta ativo. Tudo dentro do esperado.", ["Como foi meu ano?"])
+        rows = self.app.db.q("""SELECT s.nome sn, a.sev, a.msg FROM alerts a JOIN series s ON s.id=a.series_id
+                                WHERE a.user_id=? AND a.lido=0 ORDER BY CASE a.sev WHEN 'crítico' THEN 0 WHEN 'alto' THEN 1 ELSE 2 END, a.ts DESC LIMIT 4""",
+                             (self.app.user["id"],))
+        t = f"Há {st['alertas']} alerta(s) ativo(s): {st['crit']} crítico(s) e {st['alto']} alto(s).\n" + "\n".join(
+            f"• {r['sn']} ({r['sev']}): {r['msg']}" for r in rows)
+        return self.R(t, ["O que devo fazer agora?"], [("Abrir Alertas", "alerts")])
+
+    def bestworst(self, best):
+        rv = year_review(self.app)
+        if not rv:
+            return self.R(NO_DATA)
+        r = rv["best"] if best else rv["worst"]
+        if not r:
+            return self.R("Nenhum indicador se destacou para melhor." if best else
+                          "Nenhum indicador piorou de forma relevante. Boa notícia!", ["Como foi meu ano?"])
+        return self.R(f"{'Melhor' if best else 'Mais fraco'} desempenho: {r['s']['nome']}, que {'subiu' if r['chg'] > 0 else 'caiu'} "
+                      f"{fmt(abs(r['chg']), 0)}% no período ({'bom sinal' if best else 'vale observar'}).",
+                      ["Previsões para o próximo mês"], [("Ver gráfico", "exp", r["s"]["id"])])
+
+    def goals(self):
+        hit, tot = self.app.goal_stats()
+        if not tot:
+            return self.R("Você ainda não definiu metas. Em Indicadores, selecione um cartão, clique em Editar e informe a meta — "
+                          "assim consigo dizer se está indo bem.", ["Como definir metas?"], [("Abrir Indicadores", "ind")])
+        lines = []
+        for s in self.app.db.q("SELECT * FROM series WHERE user_id=? AND meta IS NOT NULL", (self.app.user["id"],)):
+            v = [p["valor"] for p in self.app.points(s["id"])]
+            gp = goal_pct(v[-1] if v else None, s["meta"], s["sentido"])
+            if gp is not None:
+                lines.append((gp, f"• {s['nome']}: {fmt(gp, 0)}% da meta"))
+        lines.sort()
+        return self.R(f"{hit} de {tot} metas batidas.\n" + "\n".join(x for _, x in lines[:6]),
+                      ["O que devo fazer agora?", "Previsões para o próximo mês"])
+
+    def one_series(self, s):
+        v = [p["valor"] for p in self.app.points(s["id"])]
+        t = f"Sobre “{s['nome']}”:\n" + "\n".join("• " + x[1] for x in explain_series(s, v))
+        return self.R(t, [f"Previsão de {s['nome']}", "O que devo fazer agora?"], [("Ver gráfico", "exp", s["id"])])
+
+    def glossary(self, n):
+        syn = {"correlacao": "Relação entre indicadores", "outlier": "Fora do normal", "anomalia": "Fora do normal",
+               "desvio": "Variação típica (desvio padrão)", "mediana": "Valor do meio (mediana)", "projecao": "Estimativa (projeção)",
+               "previsao": "Estimativa (projeção)", "saude": "Índice de saúde", "faixa": "Faixa normal", "oscilacao": "Oscilação (%)",
+               "coeficiente de variacao": "Oscilação (%)", "pbi": "Power BI e modelo estrela"}
+        for k, termo in syn.items():
+            if k in n and termo in GLOSS:
+                return self.R(f"{termo}: {GLOSS[termo]}", ["Como foi meu ano?"])
+        for termo, texto in GLOSS.items():
+            aliases = {norm(termo), norm(termo.split("(")[0]).strip()} | {norm(x) for x in re.findall(r"\(([^)]*)\)", termo)}
+            if any(a and a in n for a in aliases):
+                return self.R(f"{termo}: {texto}", ["Como foi meu ano?"])
+        return None
+
+    def howto(self, n):
+        keys = [("importar", "Como importar uma planilha"), ("planilha", "Como importar uma planilha"),
+                ("relatorio", "Como gerar relatórios"), ("excel", "Como gerar relatórios"), ("power bi", "Como gerar relatórios"),
+                ("word", "Como gerar relatórios"), ("exportar", "Como gerar relatórios"), ("meta", "Como definir metas e limites"),
+                ("limite", "Como definir metas e limites"), ("backup", "Onde ficam os meus dados"),
+                ("dados ficam", "Onde ficam os meus dados"), ("comecar", "Primeiros passos"), ("como usar", "Primeiros passos"),
+                ("indicador", "Da planilha ao indicador")]
+        if "como" in n or "onde" in n or "ajuda" in n or "tutorial" in n:
+            for k, titulo in keys:
+                if k in n:
+                    for _, items in AJUDA:
+                        for t, x in items:
+                            if t == titulo:
+                                return self.R(f"{t}:\n{x}", ["Como foi meu ano?"], [("Abrir Ajuda", "help")])
+        return None
+
+    # ---- passo a passo do ano
+    def guided(self, i):
+        rv = year_review(self.app)
+        if not rv:
+            self.step = None
+            return self.R(NO_DATA)
+        sc, letter, word, comps = rv["grade"]
+        cont = ["Continuar", "Parar por aqui"]
+        if i == 0:
+            return self.R("Vamos olhar o seu período juntos, em 5 passos rápidos.\n\nPasso 1 de 5 — Visão geral\n" +
+                          "\n".join(review_lines(rv)[:2]) + "\nPrimeiro, o que deu certo?", cont)
+        if i == 1:
+            wins = []
+            if rv["best"]:
+                b = rv["best"]
+                wins.append(f"{b['s']['nome']} {'subiu' if b['chg'] > 0 else 'caiu'} {fmt(abs(b['chg']), 0)}% (bom sinal)")
+            hit, tot = self.app.goal_stats()
+            if tot:
+                wins.append(f"{hit} de {tot} metas batidas")
+            est = [r["s"]["nome"] for r in rv["rows"] if r["cv"] is not None and r["cv"] < 10][:2]
+            if est:
+                wins.append("números estáveis em " + ", ".join(est))
+            return self.R("Passo 2 de 5 — O que deu certo\n" + ("\n".join("• " + w for w in wins) if wins else
+                          "Ainda não vi grandes vitórias. É comum quando faltam metas ou dados."), cont)
+        if i == 2:
+            bad = []
+            if rv["worst"]:
+                w = rv["worst"]
+                bad.append(f"{w['s']['nome']} {'subiu' if w['chg'] > 0 else 'caiu'} {fmt(abs(w['chg']), 0)}% (vale observar)")
+            for r in sorted((r for r in rv["rows"] if r["gp"] is not None and r["gp"] < 90), key=lambda r: r["gp"])[:2]:
+                bad.append(f"{r['s']['nome']} está em {fmt(r['gp'], 0)}% da meta")
+            if rv["alerts"]:
+                bad.append(f"{sum(rv['alerts'].values())} alerta(s) no período")
+            return self.R("Passo 3 de 5 — Pontos de atenção\n" + ("\n".join("• " + b for b in bad) if bad else
+                          "Nada preocupante por aqui. Ótimo sinal!"), cont)
+        if i == 3:
+            fs = rv["forecast"][:3]
+            t = "Passo 4 de 5 — O que pode vir pela frente (30 dias)\n"
+            t += "\n".join(f"• {r['s']['nome']}: {fmt(r['base'])} → {fmt(r['end'])} (confiança {r['f']['conf'].lower()})" for r in fs) if fs \
+                else "Ainda faltam dados para estimar o futuro (preciso de 5 medições por indicador)."
+            return self.R(t + "\nÉ só uma estimativa, não uma garantia.", cont)
+        self.step = None
+        return self.R("Passo 5 de 5 — Plano de ação\n" + "\n".join(f"{k}. {a}" for k, a in enumerate(rv["actions"], 1)) +
+                      "\n\nPronto! Quer gerar um relatório com isso?", ["Gerar relatório", "Como estarão meus números no próximo mês?"],
+                      [("Abrir Meu ano", "year"), ("Ir para Relatórios", "report")])
+
+    # ---- entrada principal
+    def reply(self, text):
+        n = norm(text).strip()
+        words = set(re.findall(r"[a-z0-9]+", n))
+        has = lambda *w: any(x in n for x in w)
+        hw = lambda *w: any(x in words for x in w)   # palavra inteira (evita “sim” dentro de “simples”)
+        if not n:
+            return self.R("Pode escrever sua pergunta ou escolher uma sugestão abaixo.", ["Como foi meu ano?", "O que devo fazer agora?"])
+        if self.step is not None:
+            if hw("parar", "chega", "sair", "depois") or has("nao quero"):
+                self.step = None
+                return self.R("Tudo bem! Se quiser retomar, é só pedir “me guie pelo meu ano”.", ["Como foi meu ano?"])
+            if hw("continuar", "continua", "proximo", "sim", "vamos", "segue", "ok", "pode", "claro", "bora"):
+                self.step += 1
+                return self.guided(self.step)
+        if has("me guie", "passo a passo", "guiar", "guia pelo", "me acompanhe"):
+            self.step = 0
+            return self.guided(0)
+        if has("gerar relatorio", "fazer relatorio", "quero um relatorio"):
+            return self.R("Em Relatórios você gera Excel, Power BI, Word, HTML, JSON e CSV com um clique.", links=[("Ir para Relatórios", "report")])
+        if has("previs", "prever", "futuro", "proximo mes", "mes que vem", "vai bater", "projec", "daqui a", "proxima semana",
+               "ano que vem", "proximo ano", "estarao", "vao ficar", "vai ficar", "trimestre"):
+            return self.forecast(n)
+        if has("como foi", "balanco", "retrospectiva", "resumo do ano", "meu ano", "resumo do periodo", "ultimos 12", "como fui", "meu periodo"):
+            return self.year()
+        if has("nota", "avali", "como estou", "desempenho", "estou bem", "estamos bem", "como estamos"):
+            return self.evaluation()
+        if has("devo fazer", "o que fazer", "sugest", "melhorar", "proximos passos", "recomend", "por onde comeco") or hw("dica", "dicas", "plano"):
+            return self.recommend()
+        h = self.howto(n)
+        if h:
+            return h
+        if has("alerta", "problema", "critico", "preocup", "perigo"):
+            return self.alerts()
+        if has("melhor indicador", "destaque", "orgulho", "foi bem", "melhor desempenho"):
+            return self.bestworst(True)
+        if has("pior", "mais fraco", "dificuldade", "foi mal", "mais atrasado"):
+            return self.bestworst(False)
+        if has("o que e", "o que significa", "significa", "explica", "explique", "que e isso", "o que sao"):
+            g = self.glossary(n)
+            if g:
+                return g
+        s = self.match_series(n)
+        if s is not None:
+            return self.one_series(s)
+        if has("meta"):
+            return self.goals()
+        g = self.glossary(n)
+        if g:
+            return g
+        if has("obrigad", "valeu", "otimo", "perfeito") or hw("legal", "show"):
+            return self.R("Por nada! Estou aqui sempre que precisar.", ["Como foi meu ano?", "O que devo fazer agora?"])
+        if has("tchau", "ate logo", "ate mais"):
+            return self.R("Até logo! Seus dados ficam guardados com segurança neste computador.")
+        if hw("oi", "ola", "hey", "opa") or has("bom dia", "boa tarde", "boa noite", "e ai"):
+            return self.greet()
+        if has("quem e voce", "quem e vc", "o que voce faz", "o que vc faz", "seu nome"):
+            return self.R("Sou o Sigma, o assistente do Monitor Estatístico. Funciono neste computador, sem internet: leio os seus "
+                          "indicadores e planilhas e explico tudo em português simples. Posso avaliar, prever e sugerir ações.",
+                          ["Como foi meu ano?", "O que devo fazer agora?"])
+        return self.R("Não entendi bem, mas posso ajudar com: balanço do período, avaliação, previsões, alertas, metas, ou explicar "
+                      "um indicador ou termo (ex.: “o que é média?”). Tente uma das sugestões:",
+                      ["Como foi meu ano?", "Me guie pelo meu ano", "Previsões para o próximo mês", "O que devo fazer agora?"])
 
 
 # ----------------------------------------------------------------------------
@@ -2252,40 +2957,104 @@ class Scroll(tk.Frame):
         win = self.cv.create_window(0, 0, window=self.inner, anchor="nw")
         self.inner.bind("<Configure>", lambda e: self.cv.configure(scrollregion=self.cv.bbox("all")))
         self.cv.bind("<Configure>", lambda e: self.cv.itemconfig(win, width=e.width))
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.bind_all(seq, self._wheel, add="+")
+        Scroll._all.append(self)
+        if not Scroll._bound:
+            Scroll._bound = True
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.bind_all(seq, Scroll._dispatch, add="+")
 
-    def _wheel(self, ev):
-        try:
-            w = self.winfo_containing(ev.x_root, ev.y_root)
-            if w is None or not (str(w) + ".").startswith(str(self) + "."):
-                return
-            up = getattr(ev, "delta", 0) > 0 or ev.num == 4
-            self.cv.yview_scroll(-1 if up else 1, "units")
-        except tk.TclError:
-            pass
+    _all, _bound = [], False
+
+    @staticmethod
+    def _dispatch(ev):
+        for s in list(Scroll._all):
+            try:
+                if not s.winfo_exists():
+                    Scroll._all.remove(s)
+                    continue
+                w = s.winfo_containing(ev.x_root, ev.y_root)
+                if w is not None and (str(w) + ".").startswith(str(s) + "."):
+                    s.cv.yview_scroll(-1 if (getattr(ev, "delta", 0) > 0 or ev.num == 4) else 1, "units")
+                    return
+            except tk.TclError:
+                if s in Scroll._all:
+                    Scroll._all.remove(s)
 
     def clear(self):
         for w in self.inner.winfo_children():
             w.destroy()
 
 
+def lerp_color(c1, c2, k):
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{int(x + (y - x) * k):02x}" for x, y in zip(a, b))
+
+
+def count_up(lbl, target, suffix="", steps=12, dur=420):
+    """Número que “sobe” até o valor final (efeito de contador)."""
+    try:
+        if getattr(lbl, "_job", None):
+            lbl.after_cancel(lbl._job)
+    except tk.TclError:
+        return
+    lbl._job = None
+    if not isinstance(target, int) or target < 2:
+        lbl.config(text=f"{target}{suffix}")
+        return
+
+    def tick(i=1):
+        try:
+            lbl.config(text=f"{int(round(target * (1 - (1 - i / steps) ** 3)))}{suffix}")
+            lbl._job = lbl.after(dur // steps, tick, i + 1) if i < steps else None
+        except tk.TclError:
+            pass
+
+    tick()
+
+
+class Avatar(tk.Canvas):
+    def __init__(self, master, nome, color, size=36, bg=None):
+        super().__init__(master, width=size, height=size, bg=bg or master.cget("bg"), highlightthickness=0)
+        self.create_oval(1, 1, size - 1, size - 1, fill=color, outline=color)
+        self.create_text(size / 2, size / 2, text=initials(nome), fill="#ffffff", font=(FF, max(8, int(size * 0.34)), "bold"))
+
+
 class LineChart(tk.Canvas):
-    """Linha com banda ±2 desvios, limites, pontos em alerta, projeção e tooltip."""
+    """Linha com faixa normal, limites, pontos fora do normal, estimativa com faixa de incerteza e animação."""
 
     def __init__(self, master, **kw):
         super().__init__(master, bg=C["card"], highlightthickness=0, **kw)
-        self.v, self.labels, self.flag, self.fc = [], [], set(), []
+        self.v, self.labels, self.flag, self.fc, self.fcb = [], [], set(), [], None
         self.mu = self.sd = self.lmin = self.lmax = None
-        self.pts = []
+        self.pts, self.prog, self.fc_label, self._job = [], 1.0, None, None
         self.bind("<Configure>", lambda e: self.draw())
         self.bind("<Motion>", self.hover)
         self.bind("<Leave>", lambda e: self.delete("tip"))
 
-    def plot(self, v, labels, mu, sd, lmin, lmax, flag, fc=None):
+    def plot(self, v, labels, mu, sd, lmin, lmax, flag, fc=None, fcb=None, fc_label=None, animate=False):
         self.v, self.labels, self.mu, self.sd = v, labels, mu, sd
-        self.lmin, self.lmax, self.flag, self.fc = lmin, lmax, flag, fc or []
-        self.draw()
+        self.lmin, self.lmax, self.flag, self.fc, self.fcb, self.fc_label = lmin, lmax, flag, fc or [], fcb, fc_label
+        try:
+            if self._job:
+                self.after_cancel(self._job)
+        except tk.TclError:
+            return
+        self._job = None
+        if animate and len(v) > 2:
+            self.prog = 0.0
+            self._grow()
+        else:
+            self.prog = 1.0
+            self.draw()
+
+    def _grow(self):
+        try:
+            self.prog = min(1.0, self.prog + 0.1)
+            self.draw()
+            self._job = self.after(16, self._grow) if self.prog < 1.0 else None
+        except tk.TclError:
+            pass
 
     def draw(self):
         self.delete("all")
@@ -2298,6 +3067,8 @@ class LineChart(tk.Canvas):
             return
         pl, pr, pt, pb = 56, 18, 18, 28
         cand = list(self.v) + list(self.fc)
+        if self.fcb:
+            cand += list(self.fcb[0]) + list(self.fcb[1])
         if self.mu is not None and self.sd:
             cand += [self.mu - 2 * self.sd, self.mu + 2 * self.sd]
         cand += [x for x in (self.lmin, self.lmax) if x is not None]
@@ -2315,21 +3086,25 @@ class LineChart(tk.Canvas):
             self.create_line(pl, Y(val), w - pr, Y(val), fill=C["border"], dash=(2, 4))
             self.create_text(pl - 8, Y(val), text=fmt(val, 1), fill=C["muted"], anchor="e", font=(FF, 8))
         if self.sd:
-            self.create_rectangle(pl, Y(self.mu + 2 * self.sd), w - pr, Y(self.mu - 2 * self.sd),
-                                  fill=C["band"], outline="")
+            self.create_rectangle(pl, Y(self.mu + 2 * self.sd), w - pr, Y(self.mu - 2 * self.sd), fill=C["band"], outline="")
         if self.mu is not None:
             self.create_line(pl, Y(self.mu), w - pr, Y(self.mu), fill=C["violet"], dash=(6, 4))
         for lim in (self.lmin, self.lmax):
             if lim is not None:
                 self.create_line(pl, Y(lim), w - pr, Y(lim), fill=C["crit"], dash=(3, 3))
         self.pts = [(X(i), Y(x)) for i, x in enumerate(self.v)]
+        shown = max(2, int(math.ceil(n * self.prog))) if n > 1 else n
+        if self.fc and self.fcb and self.prog >= 1.0:
+            up = [(X(n - 1 + i), Y(x)) for i, x in enumerate([self.v[-1]] + list(self.fcb[1]))]
+            dn = [(X(n - 1 + i), Y(x)) for i, x in enumerate([self.v[-1]] + list(self.fcb[0]))][::-1]
+            self.create_polygon(*[c for p in up + dn for c in p], fill=C["band"], outline="")
         if n > 1:
-            self.create_line(*[c for p in self.pts for c in p], fill=C["accent"], width=2)
-        if self.fc:
+            self.create_line(*[c for p in self.pts[:shown] for c in p], fill=C["accent"], width=2)
+        if self.fc and self.prog >= 1.0:
             seq = [self.pts[-1]] + [(X(n - 1 + i), Y(x)) for i, x in enumerate(self.fc, 1)]
             self.create_line(*[c for p in seq for c in p], fill=C["warn"], width=2, dash=(5, 3))
-            self.create_text(X(tot - 1), h - 10, text=f"+{len(self.fc)}", fill=C["warn"], font=(FF, 8, "bold"))
-        for i, (x, y) in enumerate(self.pts):
+            self.create_text(X(tot - 1), h - 10, text=self.fc_label or f"+{len(self.fc)}", fill=C["warn"], font=(FF, 8, "bold"))
+        for i, (x, y) in enumerate(self.pts[:shown]):
             if i in self.flag:
                 self.create_oval(x - 5, y - 5, x + 5, y + 5, fill=C["crit"], outline=C["card"], width=1)
             elif n <= 80:
@@ -2339,7 +3114,7 @@ class LineChart(tk.Canvas):
 
     def hover(self, e):
         self.delete("tip")
-        if not self.pts:
+        if not self.pts or self.prog < 1.0:
             return
         i = min(range(len(self.pts)), key=lambda k: abs(self.pts[k][0] - e.x))
         x, y = self.pts[i]
@@ -2348,8 +3123,7 @@ class LineChart(tk.Canvas):
         t = self.create_text(tx, max(y - 20, 14), text=f"{self.labels[i]}  •  {fmt(self.v[i])}",
                              fill=C["text"], font=(FF, 9, "bold"), tags="tip")
         bb = self.bbox(t)
-        r = self.create_rectangle(bb[0] - 7, bb[1] - 3, bb[2] + 7, bb[3] + 3, fill=C["card"],
-                                  outline=C["accent"], tags="tip")
+        r = self.create_rectangle(bb[0] - 7, bb[1] - 3, bb[2] + 7, bb[3] + 3, fill=C["card"], outline=C["accent"], tags="tip")
         self.tag_raise(t, r)
 
 
@@ -2392,16 +3166,35 @@ class Histogram(tk.Canvas):
 
 
 class BarChart(tk.Canvas):
-    """Barras horizontais com cor por item e linha de referência opcional."""
+    """Barras horizontais com cor por item, linha de referência e animação de crescimento."""
 
     def __init__(self, master, **kw):
         super().__init__(master, bg=C["card"], highlightthickness=0, **kw)
-        self.items, self.msg, self.suffix, self.ref = [], "", "", None
+        self.items, self.msg, self.suffix, self.ref, self.prog, self._job = [], "", "", None, 1.0, None
         self.bind("<Configure>", lambda e: self.draw())
 
-    def plot(self, items, msg="", suffix="", ref=None, limit=10):
+    def plot(self, items, msg="", suffix="", ref=None, limit=10, animate=True):
         self.items, self.msg, self.suffix, self.ref = items[:limit], msg, suffix, ref
-        self.draw()
+        try:
+            if self._job:
+                self.after_cancel(self._job)
+        except tk.TclError:
+            return
+        self._job = None
+        if animate and self.items:
+            self.prog = 0.0
+            self._grow()
+        else:
+            self.prog = 1.0
+            self.draw()
+
+    def _grow(self):
+        try:
+            self.prog = min(1.0, self.prog + 0.12)
+            self.draw()
+            self._job = self.after(16, self._grow) if self.prog < 1.0 else None
+        except tk.TclError:
+            pass
 
     def draw(self):
         self.delete("all")
@@ -2414,19 +3207,29 @@ class BarChart(tk.Canvas):
         mx = max([abs(it[1]) for it in self.items] + [self.ref or 0]) or 1
         rh, lw = min(30, (h - 16) / len(self.items)), 190
         span = max(10, w - lw - 90)
+        e = 1 - (1 - self.prog) ** 3
         for i, it in enumerate(self.items):
             k, v = it[0], it[1]
             col = it[2] if len(it) > 2 else C["accent"]
             y = 8 + i * rh
-            bw = span * abs(v) / mx
+            bw = span * abs(v) / mx * e
             self.create_text(lw - 8, y + rh / 2, text=str(k)[:28], anchor="e", fill=C["text"], font=(FF, 9))
             self.create_rectangle(lw, y + 4, lw + bw, y + rh - 4, fill=col, outline="")
             self.create_text(lw + bw + 8, y + rh / 2, anchor="w", fill=C["muted"], font=(FF, 9, "bold"),
-                             text=fmt(v, 0 if abs(v) >= 1000 or self.suffix or float(v).is_integer() else 1) + self.suffix)
+                             text=fmt(v * e, 0 if abs(v) >= 1000 or self.suffix or float(v).is_integer() else 1) + self.suffix)
         if self.ref:
             x = lw + span * self.ref / mx
             self.create_line(x, 4, x, h - 4, fill=C["muted"], dash=(4, 3))
             self.create_text(x, h - 2, text=f"{fmt(self.ref, 0)}{self.suffix}", anchor="s", fill=C["muted"], font=(FF, 8))
+
+
+def sigma_chip(parent, text, cmd):
+    l = tk.Label(parent, text=text, bg=C["input"], fg=C["accent"], font=(FF, 9, "bold"), padx=12, pady=6,
+                 cursor="hand2", highlightthickness=1, highlightbackground=C["border"])
+    l.bind("<Button-1>", lambda e: cmd())
+    l.bind("<Enter>", lambda e: l.config(bg=C["sel"]))
+    l.bind("<Leave>", lambda e: l.config(bg=C["input"]))
+    return l
 
 
 def draw_spark(c, v):
@@ -2573,6 +3376,11 @@ class DashboardPage(Page):
         self.b_text.pack(anchor="w")
         self.b_btn = tk.Frame(self.banner, bg=C["card"])
         self.b_btn.pack(side="right", padx=16)
+        sg = tk.Frame(self, bg=C["bg"])
+        sg.pack(fill="x", padx=32, pady=(0, 10))
+        label(sg, "Pergunte ao Sigma:", 9, True, C["muted"]).pack(side="left", padx=(0, 10))
+        for tx in ("Como foi meu ano?", "Previsões para o próximo mês", "O que devo fazer agora?"):
+            sigma_chip(sg, tx, lambda x=tx: (app.show("sigma"), app.pages["sigma"].send(x))).pack(side="left", padx=(0, 8))
         strip = tk.Frame(self, bg=C["bg"])
         strip.pack(fill="x", padx=32)
         self.tiles = []
@@ -2628,12 +3436,14 @@ class DashboardPage(Page):
         uid = a.user["id"]
         nds = a.db.one("SELECT COUNT(*) c, COALESCE(SUM(n),0) l FROM datasets WHERE user_id=?", (uid,))
         hc = C["ok"] if st["saude"] >= 80 else C["warn"] if st["saude"] >= 50 else C["crit"]
+        self.sub.config(text=f"{saudacao()}, {(a.user['nome'] or '').split()[0] if a.user['nome'] else ''}. "
+                             f"{DICAS[date.today().toordinal() % len(DICAS)]}")
         vals = [(st["series"], "números que você acompanha"), (st["pontos"], "valores já registrados"),
                 (st["alertas"], f"{st['crit']} críticos · {st['alto']} altos"),
                 (f"{hit}/{tot}", f"{fmt(hit / tot * 100, 0)}% das metas" if tot else "nenhuma meta definida"),
                 (nds["c"], f"{nds['l']} linhas importadas"), (f"{st['saude']}%", "100% = nenhum alerta")]
         for (v, s), (val, sub) in zip(self.tiles, vals):
-            v.config(text=str(val))
+            count_up(v, val) if isinstance(val, int) else v.config(text=str(val))
             s.config(text=sub)
         self.tiles[5][0].config(fg=hc)
         items, below = [], 0
@@ -2658,6 +3468,991 @@ class DashboardPage(Page):
         for it in a.insights():
             lv = LEVEL_TAG[it["nivel"]]
             self.tree.insert("", "end", values=(lv, it["titulo"], it["texto"]), tags=(lv,))
+
+
+# ----------------------------------------------------------------------------
+# Login de verdade: contas salvas no banco, recuperação de senha e bloqueio por tentativas
+# ----------------------------------------------------------------------------
+TAGLINES = ["Seus números, em português simples.", "Importe planilhas e descubra o que elas dizem.",
+            "Alertas, metas e previsões num só lugar.", "Relatórios em Excel, Power BI e Word."]
+
+
+class RecoveryDialog(tk.Toplevel):
+    """Mostra o código de recuperação uma única vez."""
+
+    def __init__(self, app, code, done=None, titulo="Guarde o seu código de recuperação"):
+        super().__init__(app, bg=C["panel"])
+        self.app, self.code, self.done = app, code, done
+        self.title(titulo)
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+        box = tk.Frame(self, bg=C["panel"], padx=28, pady=22)
+        box.pack()
+        label(box, titulo, 15, True).pack(anchor="w")
+        label(box, "Se você esquecer a senha, este código é a única forma de recuperar a conta.\n"
+                   "Ele não será mostrado de novo. Guarde em um lugar seguro (papel, gerenciador de senhas).",
+              10, color=C["muted"], justify="left").pack(anchor="w", pady=(4, 14))
+        tk.Label(box, text=code, bg=C["input"], fg=C["accent"], font=("Courier New", 24, "bold"), padx=24, pady=14,
+                 highlightthickness=1, highlightbackground=C["border"]).pack(fill="x")
+        row = tk.Frame(box, bg=C["panel"])
+        row.pack(anchor="w", pady=12)
+        Btn(row, "Copiar código", self.copy, "ghost").pack(side="left")
+        Btn(row, "Salvar em arquivo", self.save, "ghost").pack(side="left", padx=8)
+        self.ok = tk.BooleanVar(value=False)
+        check(box, "Guardei o código em um lugar seguro", self.ok).pack(anchor="w")
+        Btn(box, "Continuar", self.close).pack(anchor="e", pady=(12, 0))
+
+    def copy(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.code)
+        self.app.toast("Código copiado.")
+
+    def save(self):
+        path = filedialog.asksaveasfilename(defaultextension=".txt", initialfile="codigo_recuperacao_monitor_estatistico.txt")
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"Monitor Estatístico — código de recuperação\nUsuário: @{self.app.user['username'] if self.app.user else ''}\n"
+                        f"Código: {self.code}\nGerado em {datetime.now():%d/%m/%Y %H:%M}\n")
+            self.app.toast("Arquivo salvo.")
+
+    def close(self):
+        if not self.ok.get():
+            return messagebox.showinfo("Código de recuperação", "Marque a caixa confirmando que você guardou o código.", parent=self)
+        self.destroy()
+        if self.done:
+            self.done()
+
+
+class ForgotDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app, bg=C["panel"])
+        self.app = app
+        self.title("Recuperar senha")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+        box = tk.Frame(self, bg=C["panel"], padx=26, pady=20)
+        box.pack()
+        label(box, "Recuperar senha", 15, True).grid(row=0, column=0, columnspan=2, sticky="w", padx=6)
+        label(box, "Use o código de recuperação que você recebeu ao criar a conta.", 9, color=C["muted"]).grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 8))
+        self.v = {k: tk.StringVar() for k in ("user", "code", "pw", "pw2")}
+        field(box, 2, 0, "Usuário", lambda p: entry(p, self.v["user"], width=26))
+        field(box, 2, 1, "Código de recuperação", lambda p: entry(p, self.v["code"], width=26))
+        field(box, 3, 0, "Nova senha", lambda p: entry(p, self.v["pw"], "•", 26))
+        field(box, 3, 1, "Repetir nova senha", lambda p: entry(p, self.v["pw2"], "•", 26))
+        self.msg = label(box, "", 9, color=C["crit"], wraplength=420, justify="left")
+        self.msg.grid(row=4, column=0, columnspan=2, sticky="w", padx=6)
+        bt = tk.Frame(box, bg=C["panel"])
+        bt.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        Btn(bt, "Cancelar", self.destroy, "ghost").pack(side="left", padx=6)
+        Btn(bt, "Redefinir senha", self.run).pack(side="left")
+
+    def run(self):
+        v = self.v
+        if v["pw"].get() != v["pw2"].get():
+            return self.msg.config(text="As senhas não conferem.")
+        try:
+            code = reset_password(self.app.db, v["user"].get(), v["code"].get(), v["pw"].get())
+        except ValueError as e:
+            return self.msg.config(text=str(e))
+        self.destroy()
+        self.app.toast("Senha alterada. Entre com a nova senha.")
+        RecoveryDialog(self.app, code, titulo="Novo código de recuperação")
+
+
+class DeleteProfileDialog(tk.Toplevel):
+    """Exclusão definitiva do perfil: pede a senha e uma confirmação digitada."""
+
+    def __init__(self, app):
+        super().__init__(app, bg=C["panel"])
+        self.app = app
+        self.title("Excluir meu perfil")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+        uid = app.user["id"]
+        q = lambda sql: app.db.one(sql, (uid,))[0]
+        box = tk.Frame(self, bg=C["panel"], padx=28, pady=22)
+        box.pack()
+        label(box, "Excluir meu perfil", 15, True, C["crit"]).pack(anchor="w")
+        label(box, "Isso apaga para sempre, deste computador:", 10, color=C["muted"]).pack(anchor="w", pady=(6, 4))
+        for t in (f"{q('SELECT COUNT(*) FROM series WHERE user_id=?')} indicadores e "
+                  f"{q('SELECT COUNT(*) FROM points p JOIN series s ON s.id=p.series_id WHERE s.user_id=?')} medições",
+                  f"{q('SELECT COUNT(*) FROM datasets WHERE user_id=?')} planilhas importadas",
+                  f"{q('SELECT COUNT(*) FROM chat WHERE user_id=?')} mensagens com o Sigma",
+                  "sua conta, os dados da empresa e as preferências"):
+            label(box, "•  " + t, 10).pack(anchor="w")
+        Btn(box, "Exportar meus dados antes (JSON)", self.export, "ghost").pack(anchor="w", pady=(12, 8))
+        self.pw, self.word = tk.StringVar(), tk.StringVar()
+        g = tk.Frame(box, bg=C["panel"])
+        g.pack(fill="x")
+        field(g, 0, 0, "Sua senha", lambda p: entry(p, self.pw, "•", 30))
+        field(g, 1, 0, "Digite EXCLUIR para confirmar", lambda p: entry(p, self.word, width=30))
+        self.msg = label(box, "", 9, color=C["crit"])
+        self.msg.pack(anchor="w")
+        bt = tk.Frame(box, bg=C["panel"])
+        bt.pack(fill="x", pady=(10, 0))
+        Btn(bt, "Excluir definitivamente", self.confirm, "danger").pack(side="right")
+        Btn(bt, "Cancelar", self.destroy, "ghost").pack(side="right", padx=8)
+
+    def export(self):
+        path = filedialog.asksaveasfilename(defaultextension=".json", initialfile="meus_dados.json")
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(build_json(self.app), f, ensure_ascii=False, indent=2)
+            self.app.toast("Dados exportados.")
+
+    def confirm(self):
+        u = self.app.user
+        if not check_pw(self.pw.get(), u["salt"], u["hash"]):
+            return self.msg.config(text="Senha incorreta.")
+        if self.word.get().strip().upper() != "EXCLUIR":
+            return self.msg.config(text="Digite a palavra EXCLUIR para confirmar.")
+        delete_user(self.app.db, u["id"])
+        self.destroy()
+        self.app.logout()
+        self.app.toast("Perfil excluído. Seus dados foram apagados.", "info")
+
+
+class LoginScreen(tk.Frame):
+    """Tela de acesso: contas salvas no banco, criação em 2 passos, recuperação de senha e animação da marca."""
+
+    def __init__(self, master, app):
+        super().__init__(master, bg=C["bg"])
+        self.app, self.alive, self.t0 = app, True, time.time()
+        self.columnconfigure(0, weight=11)
+        self.columnconfigure(1, weight=9)
+        self.rowconfigure(0, weight=1)
+        self.art = tk.Canvas(self, bg=C["bar"], highlightthickness=0)
+        self.art.grid(row=0, column=0, sticky="nsew")
+        right = tk.Frame(self, bg=C["bg"])
+        right.grid(row=0, column=1, sticky="nsew")
+        self.card = tk.Frame(right, bg=C["card"], highlightthickness=1, highlightbackground=C["border"], padx=34, pady=26)
+        self.card.place(relx=.5, rely=.5, anchor="center", x=0)
+        tabs = tk.Frame(self.card, bg=C["card"])
+        tabs.pack(fill="x", pady=(0, 10))
+        self.tab_lbl = {}
+        for key, text in (("in", "Entrar"), ("up", "Criar conta")):
+            l = tk.Label(tabs, text=text, font=(FF, 12, "bold"), bg=C["card"], cursor="hand2", padx=2)
+            l.pack(side="left", padx=(0, 22))
+            l.bind("<Button-1>", lambda e, k=key: self.tab(k))
+            self.tab_lbl[key] = l
+        self.body = tk.Frame(self.card, bg=C["card"])
+        self.body.pack()
+        self.msg = label(self.card, "", 9, color=C["crit"], wraplength=380, justify="left")
+        self.msg.pack(anchor="w", pady=(8, 0))
+        self.build_in()
+        self.build_up1()
+        self.build_up2()
+        self.tab("in")
+        self.bind("<Destroy>", lambda e: setattr(self, "alive", False) if e.widget is self else None)
+        self.after(40, self.tick)
+
+    # ---- utilidades
+    def say(self, text, kind="crit"):
+        self.msg.config(text=text, fg={"crit": C["crit"], "ok": C["ok"], "info": C["muted"]}[kind])
+
+    def shake(self, i=0):
+        offs = [-10, 10, -8, 8, -4, 4, 0]
+        try:
+            if i < len(offs):
+                self.card.place_configure(x=offs[i])
+                self.after(30, self.shake, i + 1)
+        except tk.TclError:
+            pass
+
+    def tab(self, key):
+        for k, l in self.tab_lbl.items():
+            l.config(fg=C["accent"] if k == key else C["muted"])
+        for f in (self.f_in, self.f_up1, self.f_up2):
+            f.pack_forget()
+        (self.f_in if key == "in" else self.f_up1).pack()
+        self.say("")
+        if key == "in":
+            self.fill_accounts()
+
+    @staticmethod
+    def toggle_eye(ent, lbl):
+        hidden = ent.cget("show") == "•"
+        ent.config(show="" if hidden else "•")
+        lbl.config(text="Esconder" if hidden else "Mostrar")
+
+    def pw_row(self, parent, var, width=34):
+        pr = tk.Frame(parent, bg=C["card"])
+        e = entry(pr, var, "•", width)
+        e.pack(side="left", fill="x", expand=True, ipady=6)
+        eye = tk.Label(pr, text="Mostrar", bg=C["card"], fg=C["accent"], font=(FF, 9, "bold"), cursor="hand2", padx=8)
+        eye.pack(side="left")
+        eye.bind("<Button-1>", lambda ev: self.toggle_eye(e, eye))
+        return pr, e
+
+    # ---- entrar
+    def build_in(self):
+        f = self.f_in = tk.Frame(self.body, bg=C["card"])
+        label(f, "Bem-vindo de volta", 18, True).pack(anchor="w")
+        label(f, "Entre para continuar de onde parou.", 10, color=C["muted"]).pack(anchor="w", pady=(0, 8))
+        self.acc_frame = tk.Frame(f, bg=C["card"])
+        self.acc_frame.pack(fill="x")
+        self.u, self.p, self.keep = tk.StringVar(), tk.StringVar(), tk.BooleanVar(value=True)
+        label(f, "Usuário ou e-mail", 9, color=C["muted"]).pack(anchor="w", pady=(8, 3))
+        self.e_user = entry(f, self.u, width=40)
+        self.e_user.pack(fill="x", ipady=6)
+        label(f, "Senha", 9, color=C["muted"]).pack(anchor="w", pady=(10, 3))
+        pr, self.e_pw = self.pw_row(f, self.p)
+        pr.pack(fill="x")
+        check(f, "Manter conectado neste computador", self.keep).pack(anchor="w", pady=(10, 0))
+        Btn(f, "Entrar", self.do_login).pack(fill="x", pady=(14, 8))
+        links = tk.Frame(f, bg=C["card"])
+        links.pack(fill="x")
+        fp = label(links, "Esqueci minha senha", 9, color=C["accent"], cursor="hand2")
+        fp.pack(side="left")
+        fp.bind("<Button-1>", lambda e: ForgotDialog(self.app))
+        cr = label(links, "Criar uma conta", 9, color=C["accent"], cursor="hand2")
+        cr.pack(side="right")
+        cr.bind("<Button-1>", lambda e: self.tab("up"))
+        for e in (self.e_user, self.e_pw):
+            e.bind("<Return>", lambda ev: self.do_login())
+
+    def fill_accounts(self):
+        for w in self.acc_frame.winfo_children():
+            w.destroy()
+        rows = self.app.db.q("SELECT username, nome FROM users ORDER BY COALESCE(ultimo_login, criado) DESC LIMIT 4")
+        if not rows:
+            return
+        label(self.acc_frame, "QUEM ESTÁ USANDO?", 8, True, C["muted"]).pack(anchor="w", pady=(0, 6))
+        row = tk.Frame(self.acc_frame, bg=C["card"])
+        row.pack(anchor="w")
+        for r in rows:
+            cell = tk.Frame(row, bg=C["card"], cursor="hand2", padx=8, pady=6, highlightthickness=1,
+                            highlightbackground=C["border"])
+            cell.pack(side="left", padx=(0, 8))
+            Avatar(cell, r["nome"], avatar_color(r["username"]), 34, C["card"]).pack()
+            label(cell, (r["nome"].split() or ["?"])[0][:10], 9, True).pack()
+            label(cell, "@" + r["username"][:10], 8, color=C["muted"]).pack()
+            bind_tree(cell, "<Button-1>", lambda e, u=r["username"]: self.pick(u))
+
+    def pick(self, username):
+        self.u.set(username)
+        self.e_pw.focus_set()
+
+    def do_login(self):
+        if not self.u.get().strip() or not self.p.get():
+            return self.say("Informe o usuário e a senha.")
+        res, info = login_attempt(self.app.db, self.u.get(), self.p.get())
+        if res == "ok":
+            return self.app.start_session(info, self.keep.get())
+        if res == "locked":
+            self.say(f"Muitas tentativas erradas. Tente de novo em {info} segundos.")
+        elif res == "bad":
+            self.say(f"Senha incorreta. Restam {info} tentativa(s) antes do bloqueio temporário.")
+        else:
+            self.say("Não encontramos essa conta. Confira o usuário ou crie uma conta nova.")
+        self.shake()
+
+    # ---- criar conta (2 passos)
+    def build_up1(self):
+        f = self.f_up1 = tk.Frame(self.body, bg=C["card"])
+        label(f, "Crie sua conta", 18, True).pack(anchor="w")
+        label(f, "Passo 1 de 2 — seus dados de acesso", 10, color=C["muted"]).pack(anchor="w", pady=(0, 6))
+        self.rv = {k: tk.StringVar() for k in ("nome", "email", "user", "pw", "pw2", "emp", "cnpj", "setor", "porte", "cidade")}
+        self.rv["demo"] = tk.BooleanVar(value=False)
+        g = tk.Frame(f, bg=C["card"])
+        g.pack()
+        field(g, 0, 0, "Nome completo", lambda p: entry(p, self.rv["nome"], width=22))
+        field(g, 0, 1, "E-mail (opcional)", lambda p: entry(p, self.rv["email"], width=22))
+        eu = field(g, 1, 0, "Usuário (para entrar)", lambda p: entry(p, self.rv["user"], width=22))
+        self.pw1 = field(g, 1, 1, "Senha", lambda p: entry(p, self.rv["pw"], "•", 22))
+        self.user_hint = label(g, "", 8, color=C["muted"])
+        self.user_hint.grid(row=2, column=0, sticky="w", padx=8)
+        sf = tk.Frame(g, bg=C["card"])
+        sf.grid(row=2, column=1, sticky="ew", padx=8)
+        self.sbar = tk.Canvas(sf, width=110, height=6, bg=C["border"], highlightthickness=0)
+        self.sbar.pack(side="left")
+        self.slab = label(sf, "", 8, color=C["muted"])
+        self.slab.pack(side="left", padx=6)
+        self.pw2 = field(g, 3, 0, "Repetir senha", lambda p: entry(p, self.rv["pw2"], "•", 22))
+        self.match = label(g, "", 8, color=C["muted"])
+        self.match.grid(row=3, column=1, sticky="sw", padx=8, pady=(0, 8))
+        eu.bind("<KeyRelease>", lambda e: self.check_user())
+        self.pw1.bind("<KeyRelease>", lambda e: (self.check_strength(), self.check_match()))
+        self.pw2.bind("<KeyRelease>", lambda e: self.check_match())
+        Btn(f, "Continuar", self.up_next).pack(fill="x", pady=(8, 8))
+        lk = label(f, "Já tenho conta", 9, color=C["accent"], cursor="hand2")
+        lk.pack(anchor="w")
+        lk.bind("<Button-1>", lambda e: self.tab("in"))
+
+    def check_user(self):
+        u = self.rv["user"].get().strip().lower()
+        if not u:
+            return self.user_hint.config(text="")
+        if len(u) < 3 or not re.fullmatch(r"[a-z0-9_.-]+", u):
+            return self.user_hint.config(text="Mín. 3 letras/números", fg=C["warn"])
+        taken = self.app.db.one("SELECT 1 FROM users WHERE username=?", (u,))
+        self.user_hint.config(text="Já existe" if taken else "Disponível", fg=C["crit"] if taken else C["ok"])
+
+    def check_strength(self):
+        frac, txt, kind = password_strength(self.rv["pw"].get())
+        col = {"crit": C["crit"], "warn": C["warn"], "info": C["accent"], "ok": C["ok"], "muted": C["muted"]}[kind]
+        self.sbar.delete("all")
+        self.sbar.create_rectangle(0, 0, 110 * frac, 6, fill=col, outline="")
+        self.slab.config(text=txt, fg=col)
+
+    def check_match(self):
+        a, b = self.rv["pw"].get(), self.rv["pw2"].get()
+        self.match.config(text="" if not b else "Conferem" if a == b else "Não conferem", fg=C["ok"] if a == b else C["crit"])
+
+    def up_next(self):
+        v = self.rv
+        try:
+            validate_account(self.app.db, v["user"].get(), v["nome"].get(), v["email"].get(), v["pw"].get(), v["pw2"].get())
+        except ValueError as e:
+            self.say(str(e))
+            return self.shake()
+        self.say("")
+        self.f_up1.pack_forget()
+        self.f_up2.pack()
+
+    def build_up2(self):
+        f = self.f_up2 = tk.Frame(self.body, bg=C["card"])
+        label(f, "Sobre a sua empresa", 18, True).pack(anchor="w")
+        label(f, "Passo 2 de 2 — usamos isso para sugerir os indicadores do seu ramo", 10, color=C["muted"]).pack(anchor="w", pady=(0, 6))
+        g = tk.Frame(f, bg=C["card"])
+        g.pack()
+        field(g, 0, 0, "Nome da empresa", lambda p: entry(p, self.rv["emp"], width=22))
+        field(g, 0, 1, "CNPJ (opcional)", lambda p: entry(p, self.rv["cnpj"], width=22))
+        field(g, 1, 0, "Setor", lambda p: combo(p, self.rv["setor"], SETORES, 20, False))
+        field(g, 1, 1, "Porte", lambda p: combo(p, self.rv["porte"], PORTES, 20))
+        field(g, 2, 0, "Cidade / UF", lambda p: entry(p, self.rv["cidade"], width=22))
+        check(g, "Incluir dados de demonstração", self.rv["demo"]).grid(row=2, column=1, sticky="w", padx=8)
+        row = tk.Frame(f, bg=C["card"])
+        row.pack(fill="x", pady=(10, 0))
+        Btn(row, "Voltar", lambda: (self.f_up2.pack_forget(), self.f_up1.pack()), "ghost").pack(side="left")
+        Btn(row, "Criar conta e entrar", self.do_create).pack(side="right")
+
+    def do_create(self):
+        v, db, app = self.rv, self.app.db, self.app
+        try:
+            validate_account(db, v["user"].get(), v["nome"].get(), v["email"].get(), v["pw"].get(), v["pw2"].get())
+            uid = create_user(db, v["user"].get(), v["nome"].get(), v["email"].get(), v["pw"].get(),
+                              {"nome": v["emp"].get().strip(), "cnpj": v["cnpj"].get().strip(), "setor": v["setor"].get(),
+                               "porte": v["porte"].get(), "cidade": v["cidade"].get().strip()})
+        except ValueError as e:
+            return self.say(str(e))
+        code = set_recovery(db, uid)
+        app.user = db.one("SELECT * FROM users WHERE id=?", (uid,))
+        if v["demo"].get():
+            app.seed_demo()
+        else:
+            app.add_template()
+        RecoveryDialog(app, code, lambda: app.start_session(app.user, True))
+
+    # ---- animação da marca
+    def tick(self):
+        if not self.alive:
+            return
+        try:
+            c = self.art
+            w, h = c.winfo_width(), c.winfo_height()
+            c.delete("all")
+            if w > 120 and h > 120:
+                t = time.time() - self.t0
+                claro = self.app.tema == "claro"
+                grid, barcol, baseline = ("#26364b", "#1f4f7f", "#3b4f6b") if claro else ("#1c2530", "#1b3d63", "#31445c")
+                for k in range(1, 8):
+                    c.create_line(0, h * k / 8, w, h * k / 8, fill=grid)
+                base, top, x0, x1, nb = h * 0.84, h * 0.42, w * 0.10, w * 0.90, 17
+                bw = (x1 - x0) / nb
+                for i in range(nb):
+                    z = (i - (nb - 1) / 2) / (nb / 5.2)
+                    amp = 0.9 + 0.1 * math.sin(t * 1.6 + i * 0.7)
+                    grow = min(1.0, max(0.0, (t - 0.05 * i) / 0.9))
+                    hh = (base - top) * math.exp(-z * z / 2) * amp * grow
+                    c.create_rectangle(x0 + i * bw + 3, base - hh, x0 + (i + 1) * bw - 3, base, fill=barcol, outline="")
+                c.create_line(x0, base, x1, base, fill=baseline, width=2)
+                p = min(1.0, max(0.0, (t - 0.4) / 1.6))
+                pts, N = [], 60
+                for i in range(int(N * p) + 1):
+                    z = (i / N - 0.5) * 5.6
+                    pts += [x0 + (x1 - x0) * i / N, base - (base - top) * math.exp(-z * z / 2)]
+                if len(pts) >= 4:
+                    c.create_line(*pts, fill="#ffffff", width=4, smooth=True)
+                if p >= 1.0:
+                    cx, cy = (x0 + x1) / 2, top
+                    ph = (t * 1.1) % 1
+                    c.create_oval(cx - 12 - 14 * ph, cy - 12 - 14 * ph, cx + 12 + 14 * ph, cy + 12 + 14 * ph,
+                                  outline=lerp_color("#ffb900", C["bar"], ph), width=2)
+                    c.create_oval(cx - 8, cy - 8, cx + 8, cy + 8, fill="#ffb900", outline="")
+                c.create_text(x0, h * 0.13, text="Monitor Estatístico", anchor="w", fill="#ffffff", font=(FF, 26, "bold"))
+                tag = TAGLINES[int(t / 3.5) % len(TAGLINES)]
+                c.create_text(x0, h * 0.13 + 40, text=tag[:int(((t % 3.5) * 32) + 1)], anchor="w", fill="#9fb0c3", font=(FF, 12))
+                c.create_text(x0, h - 26, text="Seus dados ficam guardados só neste computador.", anchor="w", fill="#6f829a", font=(FF, 9))
+            self.after(40, self.tick)
+        except tk.TclError:
+            pass
+
+
+# ----------------------------------------------------------------------------
+# Toast, paleta de comandos (Ctrl+K) e botão flutuante do Sigma
+# ----------------------------------------------------------------------------
+def app_toast(self, msg, kind="ok"):
+    """Aviso rápido no canto da tela (some sozinho)."""
+    try:
+        old = getattr(self, "_toast", None)
+        if old is not None:
+            old.destroy()
+        col = {"ok": C["ok"], "warn": C["warn"], "crit": C["crit"], "info": C["accent"]}[kind]
+        f = tk.Frame(self, bg=C["bar"], highlightthickness=1, highlightbackground=col)
+        tk.Frame(f, bg=col, width=5).pack(side="left", fill="y")
+        tk.Label(f, text=msg, bg=C["bar"], fg=C["bar_on"], font=(FF, 10), padx=14, pady=10, wraplength=380, justify="left").pack(side="left")
+        self._toast = f
+
+        def step(i=0):
+            try:
+                if f.winfo_exists():
+                    f.place(relx=1.0, rely=1.0, x=-24, y=-44 - int((1 - min(1, i / 8)) ** 2 * 50), anchor="se")
+                    f.lift()
+                    if i < 8:
+                        self.after(16, step, i + 1)
+                    else:
+                        self.after(3200, lambda: f.winfo_exists() and f.destroy())
+            except tk.TclError:
+                pass
+
+        step()
+    except tk.TclError:
+        pass
+
+
+def palette_items(app):
+    items = [(f"Ir para {text}", (lambda k=key: app.show(k))) for key, text, _ in NAV]
+    items += [("Novo indicador", lambda: (app.show("ind"), SeriesDialog(app))),
+              ("Importar planilha", app.import_shortcut),
+              ("Gerar relatório em Excel", lambda: (app.show("report"), app.pages["report"].do_xlsx())),
+              ("Gerar pacote para Power BI", lambda: (app.show("report"), app.pages["report"].do_pbi())),
+              ("Gerar relatório em Word", lambda: (app.show("report"), app.pages["report"].do_docx())),
+              ("Perguntar ao Sigma: como foi meu ano?", lambda: (app.show("sigma"), app.pages["sigma"].send("Como foi meu ano?"))),
+              ("Perguntar ao Sigma: o que devo fazer agora?", lambda: (app.show("sigma"), app.pages["sigma"].send("O que devo fazer agora?"))),
+              ("Alternar tema claro/escuro", app.toggle_theme),
+              ("Sair da conta", app.logout)]
+    for nome, sid in app.series_by_name().items():
+        items.append((f"Gráfico: {nome}", (lambda i=sid: (setattr(app, "sel_series", i), app.show("exp")))))
+    return items
+
+
+class Palette(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app, bg=C["border"])
+        self.app = app
+        self.wm_overrideredirect(True)
+        w, h = 620, 340
+        self.geometry(f"{w}x{h}+{app.winfo_rootx() + (app.winfo_width() - w) // 2}+{app.winfo_rooty() + 110}")
+        inner = tk.Frame(self, bg=C["panel"])
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        self.q = tk.StringVar()
+        self.e = tk.Entry(inner, textvariable=self.q, font=(FF, 13), relief="flat", bg=C["panel"], fg=C["text"], insertbackground=C["text"])
+        self.e.pack(fill="x", padx=16, pady=(14, 8), ipady=6)
+        tk.Frame(inner, bg=C["border"], height=1).pack(fill="x")
+        self.lb = tk.Listbox(inner, font=(FF, 11), relief="flat", bg=C["panel"], fg=C["text"], selectbackground=C["sel"],
+                             selectforeground=C["sel_fg"], activestyle="none", highlightthickness=0, bd=0)
+        self.lb.pack(fill="both", expand=True, padx=8, pady=8)
+        label(inner, "Digite para buscar  ·  setas escolhem  ·  Enter abre  ·  Esc fecha", 8, color=C["muted"]).pack(pady=(0, 8))
+        self.all, self.shown = palette_items(app), []
+        self.filter()
+        self.e.bind("<KeyRelease>", self.filter)
+        self.e.bind("<Down>", lambda ev: self.move(1))
+        self.e.bind("<Up>", lambda ev: self.move(-1))
+        self.e.bind("<Return>", lambda ev: self.run())
+        self.bind("<Escape>", lambda ev: self.destroy())
+        self.e.bind("<Escape>", lambda ev: self.destroy())
+        self.lb.bind("<Double-Button-1>", lambda ev: self.run())
+        self.e.focus_force()
+
+    def filter(self, ev=None):
+        toks = norm(self.q.get()).split()
+        self.shown = [it for it in self.all if all(t in norm(it[0]) for t in toks)][:40]
+        self.lb.delete(0, "end")
+        for lab, _ in self.shown:
+            self.lb.insert("end", "   " + lab)
+        if self.shown:
+            self.lb.selection_set(0)
+
+    def move(self, d):
+        sel = self.lb.curselection()
+        i = max(0, min(len(self.shown) - 1, (sel[0] if sel else 0) + d))
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(i)
+        self.lb.see(i)
+        return "break"
+
+    def run(self):
+        sel = self.lb.curselection()
+        if not self.shown:
+            return
+        fn = self.shown[sel[0] if sel else 0][1]
+        self.destroy()
+        self.app.after(30, fn)
+
+
+# ----------------------------------------------------------------------------
+# Sigma: o assistente (chat)
+# ----------------------------------------------------------------------------
+class SigmaPage(Page):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        self.header("Sigma", "Seu assistente: pergunte sobre os seus números, peça uma avaliação ou uma previsão.")
+        Btn(self.actions, "Limpar conversa", self.clear_chat, "ghost").pack(side="left")
+        wrap = panel(self)
+        wrap.pack(fill="both", expand=True, padx=32, pady=(0, 18))
+        self.log = Scroll(wrap, bg=C["card"])
+        self.log.pack(fill="both", expand=True)
+        self.chips = tk.Frame(wrap, bg=C["card"])
+        self.chips.pack(fill="x", padx=16, pady=(4, 0))
+        bar = tk.Frame(wrap, bg=C["card"])
+        bar.pack(fill="x", padx=16, pady=12)
+        self.var = tk.StringVar()
+        self.entry = entry(bar, self.var, width=60)
+        self.entry.pack(side="left", fill="x", expand=True, ipady=7)
+        self.entry.bind("<Return>", lambda e: self.send())
+        Btn(bar, "Enviar", self.send).pack(side="left", padx=(10, 0))
+        self.uid = self.brain = self.typing = None
+        self.busy = False
+
+    def refresh(self):
+        a = self.app
+        if self.uid != a.user["id"]:
+            self.uid, self.brain, self.busy = a.user["id"], Sigma(a), False
+            self.log.clear()
+            hist = chat_load(a.db, self.uid)
+            for r in hist:
+                self.bubble(r["papel"], r["texto"])
+            if hist:
+                self.set_chips(["Como foi meu ano?", "O que devo fazer agora?", "Previsões para o próximo mês"])
+            else:
+                self.show_reply(self.brain.greet())
+        self.entry.focus_set()
+
+    def scroll_end(self):
+        try:
+            self.log.cv.update_idletasks()
+            self.log.cv.yview_moveto(1.0)
+        except tk.TclError:
+            pass
+
+    def bubble(self, papel, texto, animate=False):
+        row = tk.Frame(self.log.inner, bg=C["card"])
+        row.pack(fill="x", padx=18, pady=6)
+        mine = papel == "user"
+        if not mine:
+            Logo(row, 28, C["card"], C["accent"]).pack(side="left", anchor="n", padx=(0, 10))
+        col = tk.Frame(row, bg=C["card"])
+        col.pack(side="right" if mine else "left")
+        bub = tk.Frame(col, bg=C["accent"] if mine else C["bg"], padx=14, pady=10)
+        bub.pack(anchor="e" if mine else "w")
+        lab = tk.Label(bub, text="" if animate else texto, bg=bub["bg"], fg=C["on_accent"] if mine else C["text"],
+                       font=(FF, 10), wraplength=620, justify="left")
+        lab.pack(anchor="w")
+        self.scroll_end()
+        return lab, col
+
+    def set_chips(self, items):
+        for w in self.chips.winfo_children():
+            w.destroy()
+        for t in items[:4]:
+            sigma_chip(self.chips, t, lambda x=t: self.send(x)).pack(side="left", padx=(0, 8), pady=(0, 4))
+
+    def add_links(self, col, links):
+        if not links:
+            return
+        row = tk.Frame(col, bg=C["card"])
+        row.pack(anchor="w", pady=(6, 0))
+        for lk in links:
+            Btn(row, lk[0], lambda k=lk: self.go(k), "ghost").pack(side="left", padx=(0, 8))
+
+    def go(self, lk):
+        if len(lk) > 2 and lk[2] is not None:
+            self.app.sel_series = lk[2]
+        self.app.show(lk[1])
+
+    def send(self, text=None):
+        if self.brain is None:
+            return
+        if self.busy:
+            if text is not None:
+                self.after(300, lambda: self.send(text))
+            return
+        text = (text if text is not None else self.var.get()).strip()
+        if not text:
+            return
+        self.var.set("")
+        self.set_chips([])
+        self.bubble("user", text)
+        chat_add(self.app.db, self.uid, "user", text)
+        self.busy = True
+        row = tk.Frame(self.log.inner, bg=C["card"])
+        row.pack(fill="x", padx=18, pady=6)
+        label(row, "Sigma está digitando…", 9, color=C["muted"], bg=C["card"]).pack(anchor="w", padx=38)
+        self.typing = row
+        self.scroll_end()
+        self.after(420, lambda: self.answer(text))
+
+    def answer(self, text):
+        try:
+            r = self.brain.reply(text)
+        except Exception:  # fronteira da interface: o assistente nunca deve derrubar o app
+            r = self.brain.R("Tive um problema para analisar isso agora. Tente reformular a pergunta ou escolha uma sugestão.",
+                             ["Como foi meu ano?", "O que devo fazer agora?"])
+        self.show_reply(r)
+
+    def show_reply(self, r):
+        try:
+            if self.typing is not None:
+                self.typing.destroy()
+        except tk.TclError:
+            pass
+        self.typing = None
+        lab, col = self.bubble("bot", r["text"], animate=True)
+
+        def finish():
+            try:
+                chat_add(self.app.db, self.uid, "bot", r["text"])
+                self.add_links(col, r["links"])
+                self.set_chips(r["chips"])
+                self.scroll_end()
+            except tk.TclError:
+                pass
+            self.busy = False
+
+        self.typewrite(lab, r["text"], finish)
+
+    def typewrite(self, lab, text, done, i=0):
+        try:
+            if not lab.winfo_exists():
+                return
+            step = max(4, len(text) // 55)
+            i = min(len(text), i + step)
+            lab.config(text=text[:i])
+            self.scroll_end()
+            if i < len(text):
+                self.after(14, self.typewrite, lab, text, done, i)
+            else:
+                done()
+        except tk.TclError:
+            self.busy = False
+
+    def clear_chat(self):
+        self.app.db.run("DELETE FROM chat WHERE user_id=?", (self.app.user["id"],))
+        self.uid = None
+        self.busy = False
+        self.refresh()
+        self.app.toast("Conversa limpa.", "info")
+
+
+# ----------------------------------------------------------------------------
+# Meu ano: retrospectiva em slides
+# ----------------------------------------------------------------------------
+GRADE_COL = {"A": "ok", "B": "ok", "C": "accent", "D": "warn", "E": "crit"}
+
+
+class YearPage(Page):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        self.header("Meu ano", "O seu período contado em poucos slides: nota, destaques, pontos de atenção, futuro e plano de ação.")
+        Btn(self.actions, "Perguntar ao Sigma", lambda: app.show("sigma"), "ghost").pack(side="left")
+        Btn(self.actions, "Gerar relatório Word", self.word).pack(side="left", padx=6)
+        self.card = panel(self)
+        self.card.pack(fill="both", expand=True, padx=32, pady=(0, 12))
+        self.stage = tk.Frame(self.card, bg=C["card"])
+        self.stage.pack(fill="both", expand=True)
+        nav = tk.Frame(self, bg=C["bg"])
+        nav.pack(fill="x", padx=32, pady=(0, 18))
+        Btn(nav, "Anterior", lambda: self.go(-1), "ghost").pack(side="left")
+        self.dots = tk.Canvas(nav, height=16, bg=C["bg"], highlightthickness=0)
+        self.dots.pack(side="left", fill="x", expand=True)
+        Btn(nav, "Próximo", lambda: self.go(1)).pack(side="right")
+        self.i, self.rv, self.builders = 0, None, []
+        self.dots.bind("<Configure>", lambda e: self.draw_dots())
+
+    def word(self):
+        path = filedialog.asksaveasfilename(defaultextension=".docx", initialfile="meu_ano.docx")
+        if path:
+            build_docx(self.app, path, f"Meu ano — {self.app.company()['nome'] or 'Empresa'}")
+            open_file(path)
+            self.app.toast("Relatório Word gerado.")
+
+    def go(self, d):
+        if self.builders:
+            self.i = max(0, min(len(self.builders) - 1, self.i + d))
+            self.show_slide()
+
+    def refresh(self):
+        self.rv = year_review(self.app)
+        self.builders = ([self.s_intro, self.s_grade, self.s_best, self.s_worst, self.s_months, self.s_future, self.s_plan]
+                         if self.rv else [self.s_empty])
+        self.i = min(self.i, len(self.builders) - 1)
+        self.show_slide()
+
+    def draw_dots(self):
+        c = self.dots
+        c.delete("all")
+        n, w = len(self.builders), c.winfo_width()
+        for k in range(n):
+            x = w / 2 + (k - (n - 1) / 2) * 22
+            c.create_oval(x - 5, 3, x + 5, 13, fill=C["accent"] if k == self.i else C["border"], outline="")
+
+    def show_slide(self):
+        for w in self.stage.winfo_children():
+            w.destroy()
+        body = tk.Frame(self.stage, bg=C["card"], padx=40, pady=28)
+        body.place(x=0, y=0, relwidth=1, relheight=1)
+        self.builders[self.i](body)
+        self.draw_dots()
+        self.slide_in(body)
+
+    def slide_in(self, body, i=0):
+        try:
+            if body.winfo_exists():
+                body.place_configure(x=int(48 * (1 - i / 6) ** 2))
+                if i < 6:
+                    self.after(14, self.slide_in, body, i + 1)
+        except tk.TclError:
+            pass
+
+    def kicker(self, body, text, color=None):
+        label(body, f"{self.i + 1} DE {len(self.builders)}  ·  {text}", 9, True, color or C["accent"]).pack(anchor="w")
+
+    # ---- slides
+    def s_empty(self, body):
+        label(body, "SEU ANO", 9, True, C["accent"]).pack(anchor="w")
+        label(body, "Ainda não há dados para contar a sua história", 22, True, wraplength=800, justify="left").pack(anchor="w", pady=(6, 8))
+        label(body, "Importe uma planilha ou lance medições nos indicadores. Com algumas semanas de dados, "
+                    "eu monto aqui a sua nota, os destaques, os pontos de atenção e as previsões.", 11, color=C["muted"],
+              wraplength=800, justify="left").pack(anchor="w")
+        Btn(body, "Importar uma planilha", lambda: self.app.show("data")).pack(anchor="w", pady=20)
+
+    def s_intro(self, body):
+        rv = self.rv
+        self.kicker(body, "SEU PERÍODO EM NÚMEROS")
+        label(body, rv["label"], 20, True, wraplength=900, justify="left").pack(anchor="w", pady=(8, 26))
+        row = tk.Frame(body, bg=C["card"])
+        row.pack(anchor="w")
+        for val, cap in ((rv["n_pts"], "medições analisadas"), (rv["n_series"], "indicadores acompanhados"), (rv["nds"], "planilhas importadas")):
+            f = tk.Frame(row, bg=C["card"], padx=0)
+            f.pack(side="left", padx=(0, 60))
+            big = label(f, "0", 44, True, C["accent"])
+            big.pack(anchor="w")
+            count_up(big, val)
+            label(f, cap, 10, color=C["muted"]).pack(anchor="w")
+        label(body, "Vamos ver como foi, passo a passo. Use “Próximo” (ou as setas do teclado).", 11, color=C["muted"]).pack(anchor="w", pady=(34, 0))
+
+    def s_grade(self, body):
+        sc, letter, word, comps = self.rv["grade"]
+        self.kicker(body, "NOTA DO PERÍODO")
+        row = tk.Frame(body, bg=C["card"])
+        row.pack(fill="both", expand=True, pady=(8, 0))
+        cv = tk.Canvas(row, width=230, height=230, bg=C["card"], highlightthickness=0)
+        cv.pack(side="left", anchor="n", padx=(0, 40))
+        col = {"ok": C["ok"], "warn": C["warn"], "crit": C["crit"], "accent": C["accent"]}[GRADE_COL[letter]]
+        cv.create_oval(20, 20, 210, 210, outline=C["border"], width=14)
+        steps = 20
+
+        def anim(i=0):
+            try:
+                cv.delete("arc")
+                cv.create_arc(20, 20, 210, 210, start=90, extent=-min(359.9, sc * 3.6 * i / steps), style="arc", width=14,
+                              outline=col, tags="arc")
+                if i < steps:
+                    cv.after(22, anim, i + 1)
+            except tk.TclError:
+                pass
+
+        anim()
+        cv.create_text(115, 100, text=letter, fill=col, font=(FF, 62, "bold"))
+        cv.create_text(115, 160, text=f"{fmt(sc, 0)} / 100", fill=C["muted"], font=(FF, 13, "bold"))
+        right = tk.Frame(row, bg=C["card"])
+        right.pack(side="left", fill="both", expand=True)
+        label(right, word, 22, True, col).pack(anchor="w")
+        label(right, "A nota combina quatro coisas:", 10, color=C["muted"]).pack(anchor="w", pady=(4, 6))
+        bc = BarChart(right, height=170)
+        bc.pack(fill="both", expand=True)
+        bc.plot([(k, v, C["ok"] if v >= 80 else C["warn"] if v >= 60 else C["crit"]) for k, (v, _) in comps.items()], suffix="", ref=None)
+
+    def series_slide(self, body, r, kicker, title, text, color, empty_msg):
+        self.kicker(body, kicker, color)
+        if r is None:
+            label(body, empty_msg, 22, True, wraplength=860, justify="left").pack(anchor="w", pady=(8, 8))
+            return
+        label(body, title, 22, True, wraplength=860, justify="left").pack(anchor="w", pady=(8, 4))
+        label(body, text, 11, color=C["muted"], wraplength=860, justify="left").pack(anchor="w", pady=(0, 10))
+        ch = LineChart(body, height=230)
+        ch.pack(fill="both", expand=True)
+        v, s = r["v"], r["s"]
+        ch.plot(v, [ts_show(p["ts"])[:8] for p in r["pts"]], r["d"]["media"], r["d"]["dp"], s["lmin"], s["lmax"],
+                {i for i, *_ in detect(v, s["lmin"], s["lmax"])}, animate=True)
+
+    def s_best(self, body):
+        b = self.rv["best"]
+        self.series_slide(body, b, "DESTAQUE", f"{b['s']['nome']} {'subiu' if b['chg'] > 0 else 'caiu'} {fmt(abs(b['chg']), 0)}%" if b else "",
+                          "Foi o indicador que mais melhorou no período. Vale entender o que deu certo para repetir." if b else "",
+                          C["ok"], "Nenhum indicador se destacou ainda. Com mais dados e metas, eu aponto os campeões.")
+
+    def s_worst(self, body):
+        w = self.rv["worst"]
+        self.series_slide(body, w, "PONTO DE ATENÇÃO", f"{w['s']['nome']} {'subiu' if w['chg'] > 0 else 'caiu'} {fmt(abs(w['chg']), 0)}%" if w else "",
+                          "Foi o indicador que mais piorou. Vale investigar o motivo e agir antes que cresça." if w else "",
+                          C["warn"], "Nada preocupante: nenhum indicador piorou de forma relevante. Ótima notícia!")
+        al = self.rv["alerts"]
+        row = tk.Frame(body, bg=C["card"])
+        row.pack(anchor="w", pady=(10, 0))
+        chip(row, f"{sum(al.values())} alerta(s) no período", "warn" if al else "ok").pack(side="left")
+        if al.get("crítico"):
+            chip(row, f"{al['crítico']} crítico(s)", "crit").pack(side="left", padx=8)
+
+    def s_months(self, body):
+        rv = self.rv
+        main = rv["main"]
+        self.kicker(body, f"MÊS A MÊS — {main['s']['nome'].upper()}")
+        if len(rv["months"]) < 2:
+            label(body, "Ainda há dados de um mês só", 22, True).pack(anchor="w", pady=(8, 6))
+            label(body, "Com dois ou mais meses de histórico eu comparo o melhor e o pior mês.", 11, color=C["muted"]).pack(anchor="w")
+            return
+        bm, wm = rv["best_month"], rv["worst_month"]
+        label(body, f"Melhor mês: {bm[0][5:]}/{bm[0][:4]}   ·   Pior mês: {wm[0][5:]}/{wm[0][:4]}", 20, True).pack(anchor="w", pady=(8, 4))
+        label(body, "Média do indicador em cada mês (verde = melhor, vermelho = pior).", 11, color=C["muted"]).pack(anchor="w", pady=(0, 8))
+        bc = BarChart(body, height=260)
+        bc.pack(fill="both", expand=True)
+        bc.plot([(f"{k[5:]}/{k[:4]}", v, C["ok"] if k == bm[0] else C["crit"] if k == wm[0] else C["accent"]) for k, v in rv["months"]], limit=12)
+
+    def s_future(self, body):
+        self.kicker(body, "O QUE PODE VIR PELA FRENTE (30 DIAS)")
+        label(body, "Se o ritmo atual continuar", 22, True).pack(anchor="w", pady=(8, 4))
+        label(body, "É uma estimativa baseada no histórico: promoções, feriados e mudanças podem alterar o resultado.", 11, color=C["muted"]).pack(anchor="w", pady=(0, 10))
+        fr, tree = make_tree(body, [("i", "Indicador"), ("h", "Hoje"), ("p", "Em 30 dias"), ("c", "Mudança"), ("k", "Confiança")], [260, 110, 110, 100, 100], 7)
+        fr.pack(fill="both", expand=True)
+        tree.tag_configure("ok", foreground=C["ok"])
+        tree.tag_configure("warn", foreground=C["warn"])
+        for r in self.rv["forecast"]:
+            tree.insert("", "end", values=(r["s"]["nome"], fmt(r["base"]), fmt(r["end"]),
+                                           f"{'+' if (r['chg'] or 0) >= 0 else '-'}{fmt(abs(r['chg'] or 0), 1)}%", r["f"]["conf"]),
+                        tags=("ok" if r["fav"] else "warn" if r["fav"] is False else "",))
+        if not self.rv["forecast"]:
+            label(body, "Ainda faltam dados: preciso de pelo menos 5 medições por indicador.", 11, color=C["muted"]).pack(anchor="w", pady=10)
+
+    def s_plan(self, body):
+        self.kicker(body, "PLANO DE AÇÃO")
+        label(body, "O que eu faria agora", 22, True).pack(anchor="w", pady=(8, 10))
+        for k, a_ in enumerate(self.rv["actions"], 1):
+            row = tk.Frame(body, bg=C["card"])
+            row.pack(anchor="w", pady=4, fill="x")
+            tk.Label(row, text=str(k), bg=C["accent"], fg=C["on_accent"], font=(FF, 10, "bold"), width=3, pady=4).pack(side="left")
+            label(row, a_, 11, wraplength=820, justify="left").pack(side="left", padx=12)
+        row = tk.Frame(body, bg=C["card"])
+        row.pack(anchor="w", pady=(18, 0))
+        Btn(row, "Conversar com o Sigma", lambda: self.app.show("sigma")).pack(side="left")
+        Btn(row, "Ver previsões", lambda: self.app.show("forecast"), "ghost").pack(side="left", padx=8)
+        Btn(row, "Gerar relatórios", lambda: self.app.show("report"), "ghost").pack(side="left")
+
+
+# ----------------------------------------------------------------------------
+# Previsões
+# ----------------------------------------------------------------------------
+HORIZONTES = {"7 dias": 7, "30 dias": 30, "90 dias": 90, "180 dias": 180}
+
+
+class ForecastPage(Page):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        self.header("Previsões", "O que pode acontecer com os seus números se o ritmo atual continuar.")
+        bar = tk.Frame(self, bg=C["bg"])
+        bar.pack(fill="x", padx=32, pady=(0, 10))
+        label(bar, "Olhar para frente:", 9, color=C["muted"]).pack(side="left")
+        self.hz = tk.StringVar(value="30 dias")
+        cb = combo(bar, self.hz, list(HORIZONTES), 10)
+        cb.pack(side="left", padx=8)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        help_icon(bar, "Estimativa (projeção)").pack(side="left")
+        label(bar, "Estimativa simples baseada no histórico. Eventos novos (promoções, feriados) podem mudar o resultado.", 8,
+              color=C["muted"]).pack(side="right")
+        mid = tk.Frame(self, bg=C["bg"])
+        mid.pack(fill="both", expand=True, padx=32, pady=(0, 18))
+        mid.columnconfigure(0, weight=3)
+        mid.columnconfigure(1, weight=2)
+        mid.rowconfigure(0, weight=1)
+        L = panel(mid)
+        L.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        fr, self.tree = make_tree(L, [("s", "Indicador"), ("h", "Hoje"), ("p", "Previsão"), ("c", "Mudança"), ("m", "Meta"), ("k", "Confiança")],
+                                  [190, 90, 100, 90, 150, 90], 14)
+        fr.pack(fill="both", expand=True, padx=10, pady=10)
+        self.tree.tag_configure("ok", foreground=C["ok"])
+        self.tree.tag_configure("warn", foreground=C["warn"])
+        self.tree.tag_configure("crit", foreground=C["crit"])
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.select())
+        R = tk.Frame(mid, bg=C["bg"])
+        R.grid(row=0, column=1, sticky="nsew")
+        R.rowconfigure(0, weight=3)
+        R.rowconfigure(1, weight=2)
+        R.columnconfigure(0, weight=1)
+        cp = panel(R)
+        cp.grid(row=0, column=0, sticky="nsew", pady=(0, 12))
+        self.chart = LineChart(cp, height=220)
+        self.chart.pack(fill="both", expand=True, padx=8, pady=8)
+        tp = panel(R)
+        tp.grid(row=1, column=0, sticky="nsew")
+        label(tp, "Em português simples", 10, True, C["muted"]).pack(anchor="w", padx=14, pady=(10, 0))
+        self.say = tk.Text(tp, wrap="word", bg=C["card"], fg=C["text"], relief="flat", font=(FF, 10), highlightthickness=0,
+                           state="disabled", padx=14, pady=6, spacing3=2)
+        self.say.pack(fill="both", expand=True)
+        for tag, col in (("ok", C["ok"]), ("warn", C["warn"]), ("crit", C["crit"]), ("info", C["muted"])):
+            self.say.tag_configure(tag, foreground=col)
+        self.rows = {}
+
+    def refresh(self):
+        a = self.app
+        h = HORIZONTES[self.hz.get()]
+        res = forecast_summary(a, h)
+        self.rows = {str(r["s"]["id"]): r for r in res}
+        self.tree.delete(*self.tree.get_children())
+        for r in res:
+            eta = r["eta"]
+            meta = "—" if r["s"]["meta"] is None else "Já batida" if eta == 0 else f"Bate em ~{int(round(eta))} dias" if eta else "Não chega no ritmo atual"
+            tag = "crit" if r["risk"] else "ok" if r["fav"] else "warn" if r["fav"] is False else ""
+            self.tree.insert("", "end", iid=str(r["s"]["id"]), tags=(tag,),
+                             values=(r["s"]["nome"], fmt(r["base"]), fmt(r["end"]),
+                                     f"{'+' if (r['chg'] or 0) >= 0 else '-'}{fmt(abs(r['chg'] or 0), 1)}%", meta, r["f"]["conf"]))
+        if res:
+            sid = str(a.sel_series) if str(a.sel_series) in self.rows else str(res[0]["s"]["id"])
+            self.tree.selection_set(sid)
+            self.select()
+        else:
+            self.chart.plot([], [], None, None, None, None, set())
+            self.say.config(state="normal")
+            self.say.delete("1.0", "end")
+            self.say.insert("end", "Para estimar o futuro preciso de pelo menos 5 medições em um indicador. "
+                                   "Importe uma planilha ou lance medições.", "info")
+            self.say.config(state="disabled")
+
+    def select(self):
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.rows:
+            return
+        r, a = self.rows[sel[0]], self.app
+        a.sel_series = r["s"]["id"]
+        h = HORIZONTES[self.hz.get()]
+        s = r["s"]
+        pts = a.points(s["id"])[-120:]
+        v = [p["valor"] for p in pts]
+        d = describe(v)
+        fp = r["f"]["pts"]
+        self.chart.plot(v, [ts_show(p["ts"])[:8] for p in pts], d["media"], d["dp"], s["lmin"], s["lmax"], set(),
+                        fc=[y for _, y, _, _ in fp], fcb=([lo for _, _, lo, _ in fp], [hi for _, _, _, hi in fp]),
+                        fc_label=f"+{h}d", animate=True)
+        self.say.config(state="normal")
+        self.say.delete("1.0", "end")
+        for nivel, frase in explain_forecast(r, h):
+            self.say.insert("end", "•  " + frase + "\n", nivel)
+        self.say.config(state="disabled")
 
 
 class SeriesDialog(tk.Toplevel):
@@ -3090,7 +4885,7 @@ class ExplorePage(Page):
             fc = forecast(v, 7) if self.fcv.get() else []
             flag = {i for i, *_ in detect(v, s["lmin"], s["lmax"])}
             self.chart.plot(v, [ts_show(p["ts"])[:8] for p in pts], d["media"] if d else None,
-                            d["dp"] if d else None, s["lmin"], s["lmax"], flag, fc)
+                            d["dp"] if d else None, s["lmin"], s["lmax"], flag, fc, animate=True)
             self.hist.plot(v)
             for nivel, frase in explain_series(s, v, fc, self.compare(sid, dias)):
                 self.say.insert("end", "•  " + frase + "\n", "info" if nivel == "info" else nivel)
@@ -3430,6 +5225,7 @@ class DatasetsPage(Page):
     def after_import(self, did):
         self.app.sel_dataset = did
         self.app.changed()
+        self.app.toast("Planilha importada com sucesso.")
 
     def clean(self):
         if not self.cur:
@@ -3818,10 +5614,11 @@ class AccountPanel(tk.Frame):
         Btn(bk, "Alternar tema claro / escuro", lambda: app.after(10, app.toggle_theme), "ghost").pack(side="left")
         Btn(bk, "Fazer backup", self.backup, "ghost").pack(side="left", padx=10)
         Btn(bk, "Restaurar backup", self.restore, "ghost").pack(side="left")
+        Btn(bk, "Novo código de recuperação", self.new_recovery, "ghost").pack(side="left", padx=10)
         bt = tk.Frame(self, bg=C["card"])
         bt.grid(row=9, column=0, columnspan=2, sticky="w", padx=6)
         Btn(bt, "Sair da conta", app.logout, "ghost").pack(side="left")
-        Btn(bt, "Excluir minha conta", self.delete_account, "danger").pack(side="left", padx=10)
+        Btn(bt, "Excluir meu perfil", self.delete_account, "danger").pack(side="left", padx=10)
 
     def save_profile(self):
         em = self.v["email"].get().strip()
@@ -3872,14 +5669,25 @@ class AccountPanel(tk.Frame):
         self.app.logout()
 
     def delete_account(self):
-        if messagebox.askyesno("Excluir conta", "Isso apaga a conta, a empresa, os indicadores, os dados externos e "
-                                                "todo o resto. Não dá para desfazer. Continuar?"):
-            self.app.db.run("DELETE FROM users WHERE id=?", (self.app.user["id"],))
-            self.app.logout()
+        DeleteProfileDialog(self.app)
+
+    def new_recovery(self):
+        pw = simpledialog.askstring("Confirmar senha", "Digite a sua senha para gerar um novo código de recuperação:",
+                                    show="•", parent=self.app)
+        if pw is None:
+            return
+        u = self.app.user
+        if not check_pw(pw, u["salt"], u["hash"]):
+            return messagebox.showerror("Código de recuperação", "Senha incorreta.")
+        code = set_recovery(self.app.db, u["id"])
+        self.app.reload_user()
+        self.refresh()
+        RecoveryDialog(self.app, code, titulo="Novo código de recuperação")
 
     def refresh(self):
         u = self.app.user
-        self.ul.config(text=f"Usuário: @{u['username']}   •   conta criada em {ts_show(u['criado'])}")
+        self.ul.config(text=f"Usuário: @{u['username']}   •   conta criada em {ts_show(u['criado'])}   •   "
+                            + ("código de recuperação ativo" if u["recup_hash"] else "sem código de recuperação (gere um abaixo)"))
         self.v["nome"].set(u["nome"] or "")
         self.v["email"].set(u["email"] or "")
 
@@ -3966,7 +5774,7 @@ class PrefsPanel(tk.Frame):
         save_prefs(sens=SENS_NOW[0])
         self.app.sync_all()
         self.app.changed()
-        messagebox.showinfo("Preferências", "Preferências salvas. Os alertas foram recalculados.")
+        self.app.toast("Preferências salvas. Os alertas foram recalculados.")
 
     def refresh(self):
         self.sens.set(SENS_NOW[0])
@@ -3994,8 +5802,10 @@ class SettingsPage(Page):
 # Aplicação
 # ----------------------------------------------------------------------------
 NAV = [("home", "Painel", DashboardPage), ("ind", "Indicadores", IndicatorsPage), ("exp", "Gráficos", ExplorePage),
-       ("data", "Planilhas", DatasetsPage), ("alerts", "Alertas", AlertsPage),
-       ("report", "Relatórios", ReportPage), ("set", "Ajustes", SettingsPage), ("help", "Ajuda", HelpPage)]
+       ("forecast", "Previsões", ForecastPage), ("year", "Meu ano", YearPage), ("data", "Planilhas", DatasetsPage),
+       ("alerts", "Alertas", AlertsPage), ("report", "Relatórios", ReportPage), ("sigma", "Sigma", SigmaPage),
+       ("set", "Ajustes", SettingsPage), ("help", "Ajuda", HelpPage)]
+HIDDEN_NAV = {"set", "help"}   # ficam no menu do perfil / Ctrl+, / F1
 
 
 class App(tk.Tk):
@@ -4009,14 +5819,20 @@ class App(tk.Tk):
             pass
         self.status = None
         self.geometry("1360x860")
-        self.minsize(1180, 720)
+        self.minsize(1280, 740)
         self.tema = load_theme()
         sens = load_prefs().get("sens")
         if sens in SENS:
             SENS_NOW[0] = sens
         apply_theme(self.tema)
         self.configure(bg=C["bg"])
-        self.db = DB(db_path)
+        try:
+            self.db = DB(db_path)
+        except sqlite3.DatabaseError as e:
+            messagebox.showerror(APP_NAME, f"Não consegui abrir o banco de dados:\n{e}\n\nSe você tem um backup, copie-o para:\n{DB_PATH}")
+            self.destroy()
+            raise SystemExit(1)
+        self._toast = self._pal = self._welcomed = self._slide_job = None
         self.user = None
         self.sel_series = self.sel_dataset = None
         self._ins = None
@@ -4111,105 +5927,7 @@ class App(tk.Tk):
     # ---- telas de acesso ----
     def show_login(self):
         self.clear()
-        root = tk.Frame(self.container, bg=C["bg"])
-        root.pack(fill="both", expand=True)
-        box = tk.Frame(root, bg=C["panel"], highlightthickness=1, highlightbackground=C["border"])
-        box.place(relx=.5, rely=.5, anchor="center")
-        left = tk.Frame(box, bg=C["hero"], width=340)
-        left.pack(side="left", fill="y")
-        left.pack_propagate(False)
-        Logo(left, 46, C["hero"], C["accent"]).pack(anchor="w", padx=34, pady=(44, 0))
-        label(left, "Monitor\nEstatístico", 22, True, "#ffffff", justify="left").pack(anchor="w", padx=34, pady=6)
-        label(left, "Seus indicadores e seus dados\nexternos em um só lugar, com\nrelatórios no estilo Power BI.",
-              10, color="#a9b8c9", justify="left").pack(anchor="w", padx=34, pady=8)
-        for t in ("• Importa CSV, Excel e JSON", "• Metas, alertas e projeções", "• Análise geral automática",
-                  "• Relatório interativo em HTML/PDF"):
-            label(left, t, 10, color="#dbe5f0").pack(anchor="w", padx=34, pady=3)
-        label(left, "", 4).pack(expand=True)
-        tg = tk.Label(left, text="Alternar tema claro / escuro", bg=C["hero"], fg="#8fa3b8", font=(FF, 9), cursor="hand2")
-        tg.pack(anchor="w", padx=34, pady=18)
-        tg.bind("<Button-1>", lambda e: self.after(10, self.toggle_theme))
-        right = tk.Frame(box, bg=C["panel"], padx=38, pady=30)
-        right.pack(side="left")
-        tabs = tk.Frame(right, bg=C["panel"])
-        tabs.pack(fill="x", pady=(0, 14))
-        self.tab_lbl = {}
-        for key, text in (("in", "Entrar"), ("up", "Criar conta")):
-            l = tk.Label(tabs, text=text, font=(FF, 13, "bold"), bg=C["panel"], cursor="hand2", padx=4)
-            l.pack(side="left", padx=(0, 22))
-            l.bind("<Button-1>", lambda e, k=key: self.switch_tab(k))
-            self.tab_lbl[key] = l
-        self.f_in = tk.Frame(right, bg=C["panel"])
-        self.f_up = tk.Frame(right, bg=C["panel"])
-        self.build_login_form(self.f_in)
-        self.build_register_form(self.f_up)
-        self.switch_tab("in")
-
-    def switch_tab(self, key):
-        for k, l in self.tab_lbl.items():
-            l.config(fg=C["accent"] if k == key else C["muted"])
-        self.f_in.pack_forget()
-        self.f_up.pack_forget()
-        (self.f_in if key == "in" else self.f_up).pack()
-
-    def build_login_form(self, f):
-        self.lv = {"user": tk.StringVar(), "pw": tk.StringVar(), "keep": tk.BooleanVar(value=True)}
-        f.columnconfigure(0, weight=1)
-        e1 = field(f, 0, 0, "Usuário ou e-mail", lambda p: entry(p, self.lv["user"], width=36))
-        e2 = field(f, 1, 0, "Senha", lambda p: entry(p, self.lv["pw"], "•", 36))
-        check(f, "Manter conectado neste computador", self.lv["keep"]).grid(row=2, column=0, sticky="w", padx=6)
-        Btn(f, "Entrar", self.do_login).grid(row=3, column=0, sticky="ew", padx=6, pady=(14, 6))
-        label(f, "Ainda não tem conta? Clique em “Criar conta”.", 9, color=C["muted"]).grid(
-            row=4, column=0, sticky="w", padx=6)
-        for e in (e1, e2):
-            e.bind("<Return>", lambda ev: self.do_login())
-        e1.focus_set()
-
-    def do_login(self):
-        row = authenticate(self.db, self.lv["user"].get(), self.lv["pw"].get())
-        if not row:
-            return messagebox.showerror("Entrar", "Usuário/e-mail ou senha incorretos.")
-        self.start_session(row, self.lv["keep"].get())
-
-    def build_register_form(self, f):
-        self.rv = {x: tk.StringVar() for x in ("nome", "email", "user", "pw", "pw2", "emp", "cnpj", "setor",
-                                               "porte", "cidade")}
-        self.rv["demo"] = tk.BooleanVar(value=False)
-        for c in (0, 1):
-            f.columnconfigure(c, weight=1)
-        label(f, "SEUS DADOS", 8, True, C["muted"]).grid(row=0, column=0, sticky="w", padx=6)
-        field(f, 1, 0, "Nome completo", lambda p: entry(p, self.rv["nome"], width=24))
-        field(f, 1, 1, "E-mail", lambda p: entry(p, self.rv["email"], width=24))
-        field(f, 2, 0, "Usuário", lambda p: entry(p, self.rv["user"], width=24))
-        field(f, 2, 1, "Senha (6+ caracteres)", lambda p: entry(p, self.rv["pw"], "•", 24))
-        field(f, 3, 0, "Repetir senha", lambda p: entry(p, self.rv["pw2"], "•", 24))
-        label(f, "SUA EMPRESA", 8, True, C["muted"]).grid(row=4, column=0, sticky="w", padx=6, pady=(10, 0))
-        field(f, 5, 0, "Nome da empresa", lambda p: entry(p, self.rv["emp"], width=24))
-        field(f, 5, 1, "CNPJ (opcional)", lambda p: entry(p, self.rv["cnpj"], width=24))
-        field(f, 6, 0, "Setor", lambda p: combo(p, self.rv["setor"], SETORES, 22, False))
-        field(f, 6, 1, "Porte", lambda p: combo(p, self.rv["porte"], PORTES, 22))
-        field(f, 7, 0, "Cidade / UF", lambda p: entry(p, self.rv["cidade"], width=24))
-        check(f, "Incluir dados de demonstração", self.rv["demo"]).grid(row=7, column=1, sticky="w", padx=6)
-        Btn(f, "Criar conta e entrar", self.do_register).grid(row=8, column=0, columnspan=2, sticky="ew",
-                                                              padx=6, pady=(14, 0))
-
-    def do_register(self):
-        v = self.rv
-        try:
-            if v["pw"].get() != v["pw2"].get():
-                raise ValueError("As senhas não conferem.")
-            uid = create_user(self.db, v["user"].get(), v["nome"].get(), v["email"].get(), v["pw"].get(),
-                              {"nome": v["emp"].get().strip(), "cnpj": v["cnpj"].get().strip(),
-                               "setor": v["setor"].get(), "porte": v["porte"].get(),
-                               "cidade": v["cidade"].get().strip()})
-        except ValueError as e:
-            return messagebox.showerror("Criar conta", str(e))
-        self.user = self.db.one("SELECT * FROM users WHERE id=?", (uid,))
-        if v["demo"].get():
-            self.seed_demo()
-        else:
-            self.add_template()  # já começa com os indicadores típicos do setor
-        self.start_session(self.user, True)
+        LoginScreen(self.container, self).pack(fill="both", expand=True)
 
     # ---- shell principal: barra superior + abas + barra de status ----
     def show_main(self):
@@ -4217,45 +5935,86 @@ class App(tk.Tk):
         self._ins = None
         bar = tk.Frame(self.container, bg=C["bar"])
         bar.pack(fill="x")
-        brand = tk.Frame(bar, bg=C["bar"])
-        brand.pack(side="left", padx=(18, 24), pady=8)
+        brand = tk.Frame(bar, bg=C["bar"], cursor="hand2")
+        brand.pack(side="left", padx=(18, 14), pady=8)
         Logo(brand, 30, C["bar"], C["accent"]).pack(side="left")
         tk.Label(brand, text="Monitor Estatístico", bg=C["bar"], fg=C["bar_on"], font=(FF, 12, "bold")).pack(side="left", padx=(10, 0))
+        bind_tree(brand, "<Button-1>", lambda e: self.show("home"))
         for key, text, _ in NAV:
-            self.items[key] = self.nav_item(bar, key, text)
-        emp = self.company()
+            if key not in HIDDEN_NAV:
+                self.items[key] = self.nav_item(bar, key, text)
         right = tk.Frame(bar, bg=C["bar"])
-        right.pack(side="right", padx=18)
-        tg = tk.Label(right, text="Tema", bg=C["bar"], fg=C["bar_fg"], font=(FF, 9), cursor="hand2")
-        tg.pack(side="right", padx=(14, 0))
-        tg.bind("<Button-1>", lambda e: self.after(10, self.toggle_theme))
-        tk.Label(right, text=f"{(emp['nome'] or 'Sua empresa')[:30]}  ·  {self.user['nome'].split()[0]}",
-                 bg=C["bar"], fg=C["bar_fg"], font=(FF, 9)).pack(side="right")
+        right.pack(side="right", padx=14)
+        av = Avatar(right, self.user["nome"], avatar_color(self.user["username"]), 32, C["bar"])
+        av.pack(side="right")
+        av.config(cursor="hand2")
+        av.bind("<Button-1>", lambda e: self.user_menu(av))
+        who = tk.Label(right, text=(self.user["nome"].split() or ["?"])[0], bg=C["bar"], fg=C["bar_fg"], font=(FF, 9), cursor="hand2", padx=8)
+        who.pack(side="right")
+        who.bind("<Button-1>", lambda e: self.user_menu(av))
+        hl = tk.Label(right, text="Ajuda", bg=C["bar"], fg=C["bar_fg"], font=(FF, 9), cursor="hand2", padx=8)
+        hl.pack(side="right")
+        hl.bind("<Button-1>", lambda e: self.show("help"))
+        sp = tk.Label(right, text="Buscar   Ctrl+K", bg=lerp_color(C["bar"], "#ffffff", 0.12), fg=C["bar_fg"], font=(FF, 9),
+                      cursor="hand2", padx=12, pady=5)
+        sp.pack(side="right", padx=(0, 10))
+        sp.bind("<Button-1>", lambda e: self.open_palette())
         sbar = tk.Frame(self.container, bg=C["panel"], highlightthickness=1, highlightbackground=C["border"])
         sbar.pack(side="bottom", fill="x")
         self.status = label(sbar, "", 9, color=C["muted"])
         self.status.pack(anchor="w", padx=14, pady=4)
         content = tk.Frame(self.container, bg=C["bg"])
         content.pack(fill="both", expand=True)
+        self.content = content
         for key, _, cls in NAV:
             self.pages[key] = cls(content, self)
-        for i, (key, _, _) in enumerate(NAV, 1):
+        vis = [k for k, _, _ in NAV if k not in HIDDEN_NAV]
+        for i, key in enumerate(vis, 1):
             self.bind_all(f"<Control-Key-{i}>", lambda e, k=key: self.user and self.show(k))
+        self.bind_all("<Control-k>", lambda e: self.user and self.open_palette())
+        self.bind_all("<Control-j>", lambda e: self.user and self.show("sigma"))
+        self.bind_all("<F1>", lambda e: self.user and self.show("help"))
+        self.bind_all("<Control-comma>", lambda e: self.user and self.show("set"))
         self.bind_all("<Control-t>", lambda e: self.after(10, self.toggle_theme))
         self.bind_all("<Control-i>", lambda e: self.user and self.import_shortcut())
         self.bind_all("<F5>", lambda e: self.user and self.changed())
+        self.bind_all("<Right>", lambda e: self.user and self.current == "year" and self.pages["year"].go(1))
+        self.bind_all("<Left>", lambda e: self.user and self.current == "year" and self.pages["year"].go(-1))
         self.sync_all()
         self.auto_backup()
         self.show("home")
+        if self._welcomed != self.user["id"]:
+            self._welcomed = self.user["id"]
+            nome = (self.user["nome"].split() or [""])[0]
+            self.after(500, lambda: self.toast(f"{saudacao()}, {nome}! Que bom ver você.", "info"))
 
     def import_shortcut(self):
         self.show("data")
         self.pages["data"].import_file()
 
+    def open_palette(self):
+        try:
+            if self._pal is not None and self._pal.winfo_exists():
+                self._pal.destroy()
+        except tk.TclError:
+            pass
+        if self.user:
+            self._pal = Palette(self)
+
+    def user_menu(self, widget):
+        m = tk.Menu(self, tearoff=0, bg=C["panel"], fg=C["text"], activebackground=C["accent"], activeforeground=C["on_accent"],
+                    bd=0, font=(FF, 10))
+        m.add_command(label="Meu perfil e ajustes", command=lambda: self.show("set"))
+        m.add_command(label="Alternar tema (Ctrl+T)", command=self.toggle_theme)
+        m.add_command(label="Ajuda (F1)", command=lambda: self.show("help"))
+        m.add_separator()
+        m.add_command(label="Sair / trocar de conta", command=self.logout)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height() + 4)
+
     def nav_item(self, parent, key, text):
         cell = tk.Frame(parent, bg=C["bar"], cursor="hand2")
         cell.pack(side="left")
-        lab = tk.Label(cell, text=text, bg=C["bar"], fg=C["bar_fg"], font=(FF, 10, "bold"), padx=14, pady=15)
+        lab = tk.Label(cell, text=text, bg=C["bar"], fg=C["bar_fg"], font=(FF, 10, "bold"), padx=12, pady=15)
         lab.pack()
         line = tk.Frame(cell, bg=C["bar"], height=3)
         line.pack(fill="x", side="bottom")
@@ -4263,7 +6022,7 @@ class App(tk.Tk):
 
         def paint(hover=False):
             act = self.current == key
-            lab.config(fg=C["bar_on"] if act or hover else C["bar_fg"])
+            lab.config(fg=C["bar_on"] if act or hover else "#ffb900" if key == "sigma" else C["bar_fg"])
             line.config(bg=C["bar_line"] if act else C["bar"])
 
         item["paint"] = paint
@@ -4274,14 +6033,27 @@ class App(tk.Tk):
         return item
 
     def show(self, key):
-        if self.current:
-            self.pages[self.current].pack_forget()
+        if key not in self.pages:
+            return
+        if self.current in self.pages:
+            self.pages[self.current].place_forget()
         self.current = key
-        self.pages[key].pack(fill="both", expand=True)
-        self.pages[key].refresh()
+        pg = self.pages[key]
+        pg.place(x=40, y=0, relwidth=1, relheight=1)
+        pg.refresh()
         for it in self.items.values():
             it["paint"]()
         self.update_badges()
+        self._slide(pg, key)
+
+    def _slide(self, pg, key, i=0):
+        try:
+            if self.current == key and pg.winfo_exists():
+                pg.place_configure(x=int(40 * (1 - i / 5) ** 2))
+                if i < 5:
+                    self._slide_job = self.after(14, self._slide, pg, key, i + 1)
+        except tk.TclError:
+            pass
 
     def update_badges(self):
         st = self.summary()
@@ -4292,7 +6064,7 @@ class App(tk.Tk):
         if self.status is not None:
             emp = self.company()["nome"] or "Sua empresa"
             self.status.config(text=f"{emp}   |   {st['series']} indicadores   {st['pontos']} medições   {n} alertas ativos   |   "
-                                    f"v{VERSION}   |   Ctrl+1..8 navegam · Ctrl+I importa · Ctrl+T tema · F5 atualiza")
+                                    f"v{VERSION}   |   Ctrl+K busca · Ctrl+1..9 abas · Ctrl+I importa · Ctrl+T tema · F1 ajuda")
 
     def changed(self):
         self._ins = None
@@ -4416,6 +6188,25 @@ class App(tk.Tk):
             self.db.con.commit()
             self.sync_alerts(sid)
         self.sel_series = self.sel_series or next(iter(self.series_by_name().values()), None)
+
+
+def app_report_exception(self, exc, val, tb):
+    """Registra o erro em erros.log e avisa com delicadeza, sem derrubar o app."""
+    msg = "".join(traceback.format_exception(exc, val, tb))
+    try:
+        with open(os.path.join(APP_DIR, "erros.log"), "a", encoding="utf-8") as f:
+            f.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S}\n{msg}\n")
+    except OSError:
+        pass
+    sys.stderr.write(msg)
+    try:
+        self.toast("Algo não saiu como esperado. O erro foi registrado em erros.log.", "warn")
+    except Exception:  # o tratador de erros nunca pode falhar
+        pass
+
+
+App.toast = app_toast
+App.report_callback_exception = app_report_exception
 
 
 if __name__ == "__main__":
